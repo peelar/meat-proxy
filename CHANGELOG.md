@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.27
 
 - A pull request whose failed checks aren't required to merge no longer shows under Unblock. Those failures show in amber, and the tooltip says they aren't required. When a required check fails, the status names that check.
 
