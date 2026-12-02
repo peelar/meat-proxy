@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A pull request whose failed checks aren't required to merge no longer shows under Unblock. Those failures show in amber, and the tooltip says they aren't required. When a required check fails, the status names that check.
+
 ## 0.3.26
 
 - A new switch in Settings, Show my drafts in the Inbox, lists the drafts you're still working on under Get these ready. They don't count as needing your thumb. Drafts left alone for days still show under Finish or close.

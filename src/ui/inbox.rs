@@ -586,13 +586,32 @@ pub(crate) fn blocker_chips(
         chips.push((blocker.label().to_owned(), tone, why.to_owned()));
     }
     if pr.ci_status == CiStatus::Failing {
-        let names: Vec<&str> = pr.failing_checks.iter().map(|c| c.name.as_str()).collect();
-        let why = match (names.is_empty(), mine) {
-            (true, true) => String::new(),
-            (true, false) => "The author has failing checks to fix first".to_owned(),
-            (false, _) => format!("Failed: {}", names.join(", ")),
+        let (blocking, optional): (Vec<&model::Check>, Vec<&model::Check>) =
+            pr.failing_checks.iter().partition(|c| c.may_block());
+        let names = |checks: &[&model::Check]| {
+            checks
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         };
-        let tone = if mine { c.danger.fg } else { c.text_muted };
+        let why = match (blocking.is_empty(), optional.is_empty(), mine) {
+            (true, true, true) => String::new(),
+            (true, true, false) => "The author has failing checks to fix first".to_owned(),
+            (false, true, _) => format!("Failed: {}", names(&blocking)),
+            (true, false, _) => format!("Failed, but not required to merge: {}", names(&optional)),
+            (false, false, _) => format!(
+                "Failed: {}. Not required to merge: {}",
+                names(&blocking),
+                names(&optional)
+            ),
+        };
+        // Only checks GitHub requires hold the merge; the others are worth a look, not a fix first.
+        let tone = match (mine, blocking.is_empty() && !optional.is_empty()) {
+            (false, _) => c.text_muted,
+            (true, false) => c.danger.fg,
+            (true, true) => c.warning.fg,
+        };
         chips.push(("CI failing".to_owned(), tone, why));
     }
     if mine && pr.unanswered() > 0 {

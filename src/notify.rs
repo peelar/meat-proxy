@@ -518,6 +518,7 @@ mod tests {
         failed.failing_checks = vec![crate::model::Check {
             name: "lint".into(),
             url: String::new(),
+            required: None,
         }];
         let events =
             evaluate_inbox_notifications(&[mine.clone()], &[failed.clone()], &[], 72, 48, 7);

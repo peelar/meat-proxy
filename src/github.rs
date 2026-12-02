@@ -549,10 +549,12 @@ const PR_FIELDS: &str = r#"
                 nodes {
                   __typename
                   ... on CheckRun {
-                    name status conclusion detailsUrl databaseId
+                    name status conclusion detailsUrl databaseId isRequired(pullRequestId: $pr)
                     checkSuite { app { id } workflowRun { workflow { id } } }
                   }
-                  ... on StatusContext { context state targetUrl createdAt }
+                  ... on StatusContext {
+                    context state targetUrl createdAt isRequired(pullRequestId: $pr)
+                  }
                 }
               }
             }
@@ -879,18 +881,35 @@ fn ci_checks(node: &serde_json::Value) -> (CiStatus, Vec<Check>) {
         // Cancelled checks are unfinished work, not a code failure or a passing check.
         pending |= !failed && !matches!(verdict.as_str(), Some("SUCCESS" | "NEUTRAL" | "SKIPPED"));
         pending |= context["status"].as_str().is_some_and(|s| s != "COMPLETED");
-        if let Some(name) = name.as_str().filter(|_| failed)
-            && !out.iter().any(|known| known.name == name)
-        {
+        let Some(name) = name.as_str().filter(|_| failed) else {
+            continue;
+        };
+        let required = context["isRequired"].as_bool();
+        if let Some(known) = out.iter_mut().find(|known| known.name == name) {
+            known.required = match (known.required, required) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            };
+        } else {
             out.push(Check {
                 name: name.to_owned(),
                 url: url.as_str().unwrap_or_default().to_owned(),
+                required,
             });
         }
     }
-    let status = if contexts.is_empty()
-        || rollup["contexts"]["pageInfo"]["hasNextPage"].as_bool() == Some(true)
-    {
+    // A required check may be among those not fetched, so "not required" is not known for sure.
+    let truncated = rollup["contexts"]["pageInfo"]["hasNextPage"].as_bool() == Some(true);
+    if truncated {
+        for check in &mut out {
+            check.required = check.required.filter(|required| *required);
+        }
+    }
+    // The ones that hold the merge lead.
+    out.sort_by_key(|check| check.required != Some(true));
+    // GitHub leaves a context out (null) when it cannot answer for one of its fields.
+    let status = if contexts.is_empty() || truncated || contexts.iter().any(|c| c.is_null()) {
         aggregate
     } else if failing {
         CiStatus::Failing
@@ -1039,9 +1058,20 @@ fn fetch_nodes(
                         let fields = PR_FIELDS
                             .replace("$own", if *own { "true" } else { "false" })
                             .replace("$files", &FILES_FETCHED.to_string());
-                        let ids = serde_json::to_string(ids).expect("serialize ids");
-                        let query =
-                            format!("query {{ nodes(ids: {ids}) {{ ...PrFields }} }}{fields}");
+                        // Whether a check is required depends on the pull request, which a
+                        // fragment cannot be told: each one gets its own copy, with its ID in.
+                        let mut picks = String::new();
+                        let mut fragments = String::new();
+                        for (i, id) in ids.iter().enumerate() {
+                            let id = serde_json::to_string(id).expect("serialize id");
+                            picks.push_str(&format!("n{i}: node(id: {id}) {{ ...PrFields{i} }} "));
+                            fragments.push_str(
+                                &fields
+                                    .replace("PrFields", &format!("PrFields{i}"))
+                                    .replace("$pr", &id),
+                            );
+                        }
+                        let query = format!("query {{ {picks}}}{fragments}");
                         let mut data = fetch_graphql(&query).or_else(|error| {
                             if is_transient(&error) {
                                 fetch_graphql(&query)
@@ -1049,10 +1079,7 @@ fn fetch_nodes(
                                 Err(error)
                             }
                         })?;
-                        let serde_json::Value::Array(batch) = data["nodes"].take() else {
-                            return Err("GitHub did not return the pull requests".to_string());
-                        };
-                        nodes.extend(batch);
+                        nodes.extend((0..ids.len()).map(|i| data[format!("n{i}")].take()));
                     }
                     Ok(nodes)
                 })
@@ -1569,6 +1596,57 @@ mod tests {
                 "state": "FAILURE", "contexts": { "pageInfo": { "hasNextPage": false }, "nodes": checks }
             } } }] }
         })
+    }
+
+    #[test]
+    fn only_a_required_failed_check_holds_the_merge() {
+        let parse = |checks| {
+            let mut node = pr_with_checks(checks);
+            node["mergeStateStatus"] = json!("BLOCKED");
+            parse_graphql_pr(
+                &node,
+                Ownership::Mine,
+                IncomingReason::NotIncoming,
+                None,
+                true,
+            )
+            .unwrap()
+        };
+        let run = |name: &str, conclusion: &str, required: bool| {
+            json!({
+                "__typename": "CheckRun", "name": name, "status": "COMPLETED",
+                "conclusion": conclusion, "detailsUrl": "", "isRequired": required,
+                "checkSuite": { "app": { "id": "actions" }, "workflowRun": { "workflow": { "id": name } } }
+            })
+        };
+        // saleor/monorepo#372: optional checks failed, the required ones passed; a review holds it.
+        let pr = parse(vec![
+            run("oss-check", "FAILURE", false),
+            run("lint", "SUCCESS", true),
+            json!({ "__typename": "StatusContext", "context": "ci/vendor", "state": "ERROR", "targetUrl": "", "isRequired": false }),
+        ]);
+        assert_eq!(pr.ci_status, CiStatus::Failing);
+        assert_eq!(pr.failing_checks.len(), 2);
+        assert!(pr.blockers().is_empty());
+
+        // A required one failed too: it leads and holds the merge.
+        let pr = parse(vec![
+            run("oss-check", "FAILURE", false),
+            run("lint", "FAILURE", true),
+        ]);
+        let failed: Vec<(&str, Option<bool>)> = pr
+            .failing_checks
+            .iter()
+            .map(|c| (c.name.as_str(), c.required))
+            .collect();
+        assert_eq!(failed, [("lint", Some(true)), ("oss-check", Some(false))]);
+        assert_eq!(pr.blockers(), [crate::model::Blocker::ChecksFailing]);
+
+        // GitHub could not say for some check, and left them all out: its own verdict stands.
+        let pr = parse(vec![serde_json::Value::Null, serde_json::Value::Null]);
+        assert_eq!(pr.ci_status, CiStatus::Failing);
+        assert!(pr.failing_checks.is_empty());
+        assert_eq!(pr.blockers(), [crate::model::Blocker::ChecksFailing]);
     }
 
     #[test]

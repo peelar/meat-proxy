@@ -153,7 +153,7 @@ pub enum Blocker {
     Conflicts,
     /// The repository wants the branch up to date with its base before it merges.
     Behind,
-    /// Checks failed, and GitHub does not allow the merge as it is.
+    /// A check that holds the merge failed, and GitHub does not allow the merge as it is.
     ChecksFailing,
 }
 
@@ -182,6 +182,15 @@ pub struct Ask {
 pub struct Check {
     pub name: String,
     pub url: String,
+    /// GitHub will not merge the pull request until it passes; None when GitHub did not say.
+    pub required: Option<bool>,
+}
+
+impl Check {
+    /// It holds the merge, or might: only a check GitHub calls optional does not.
+    pub fn may_block(&self) -> bool {
+        self.required != Some(false)
+    }
 }
 
 /// Whether GitHub would let the PR be merged right now, and if not, why.
@@ -473,7 +482,8 @@ impl PullRequest {
     }
 
     /// What keeps it from merging that its author can clear, the one to deal with first leading.
-    /// Failing checks count only while GitHub refuses the merge: a failed optional check is noise.
+    /// Failing checks count only while GitHub refuses the merge, and only when one of them is
+    /// required: a failed optional check is noise, even while a missing review holds the merge.
     pub fn blockers(&self) -> Vec<Blocker> {
         let mut out = Vec::new();
         if self.merge_readiness == MergeReadiness::Conflicts {
@@ -482,7 +492,10 @@ impl PullRequest {
         if self.merge_readiness == MergeReadiness::Behind {
             out.push(Blocker::Behind);
         }
-        if self.ci_status == CiStatus::Failing && !self.merge_readiness.is_ready() {
+        if self.ci_status == CiStatus::Failing
+            && !self.merge_readiness.is_ready()
+            && (self.failing_checks.is_empty() || self.failing_checks.iter().any(Check::may_block))
+        {
             out.push(Blocker::ChecksFailing);
         }
         out
@@ -493,10 +506,15 @@ impl PullRequest {
         self.unanswered_threads.unwrap_or(0)
     }
 
-    /// "CI failing: lint +2", naming the first failed check when the checks are known. Check names
-    /// run long, so the one named is cut short.
+    /// "CI failing: lint +2", naming the failed checks that hold the merge when the checks are
+    /// known. Check names run long, so the one named is cut short.
     pub fn failing_label(&self) -> String {
-        let Some((first, rest)) = self.failing_checks.split_first() else {
+        let blocking: Vec<&Check> = self
+            .failing_checks
+            .iter()
+            .filter(|c| c.may_block())
+            .collect();
+        let Some((first, rest)) = blocking.split_first() else {
             return "CI failing".to_owned();
         };
         let mut name: String = first.name.chars().take(28).collect();
@@ -1019,18 +1037,34 @@ mod tests {
         commented.review_state = ReviewState::Approved;
         assert_eq!(attention(&commented), PrAttention::MyOpenApproved);
 
-        let check = |name: &str| Check {
+        let check = |name: &str, required| Check {
             name: name.into(),
             url: String::new(),
+            required,
         };
         red.failing_checks = vec![
-            check("Lint, types, unit and E2E tests on every push"),
-            check("b"),
+            check("Lint, types, unit and E2E tests on every push", None),
+            check("b", None),
         ];
         assert_eq!(
             red.failing_label(),
             "CI failing: Lint, types, unit and E2E te… +1"
         );
+
+        // saleor/monorepo#372: only optional checks failed, and a missing review holds the merge.
+        let mut optional = waiting.clone();
+        optional.merge_readiness = MergeReadiness::NeedsReview;
+        optional.failing_checks = vec![
+            check("oss-check", Some(false)),
+            check("licenses", Some(false)),
+        ];
+        assert!(optional.blockers().is_empty());
+        assert_eq!(attention(&optional), PrAttention::MyOpenWaiting);
+        // One of them is required: that one holds the merge and is the one named.
+        optional.failing_checks.push(check("lint", Some(true)));
+        assert_eq!(optional.blockers(), [Blocker::ChecksFailing]);
+        assert_eq!(attention(&optional), PrAttention::MyOpenBlocked);
+        assert_eq!(optional.failing_label(), "CI failing: lint");
     }
 
     #[test]
@@ -1052,10 +1086,12 @@ mod tests {
             Check {
                 name: "lint".into(),
                 url: "https://github.com/org/a/actions/runs/5/job/1".into(),
+                required: None,
             },
             Check {
                 name: "ci/vendor".into(),
                 url: String::new(),
+                required: None,
             },
         ];
         let failing = pr.agent_prompt().unwrap();

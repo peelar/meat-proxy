@@ -598,9 +598,10 @@ pub(crate) static SCENES: &[Scene] = &[
         seed_preview(s);
         s.page = Page::Inbox;
         s.filter = InboxFilter::Inbox;
-        let check = |name: &str, run: u64| model::Check {
+        let check = |name: &str, run: u64, required| model::Check {
             name: name.into(),
             url: format!("https://github.com/acme/cli/actions/runs/{run}/job/1"),
+            required: Some(required),
         };
         let asked = |hours_ago, again| {
             Some(model::Ask {
@@ -618,7 +619,8 @@ pub(crate) static SCENES: &[Scene] = &[
                 "acme/cli#889" => {
                     pr.ci_status = CiStatus::Failing;
                     pr.merge_readiness = model::MergeReadiness::NeedsReview;
-                    pr.failing_checks = vec![check("lint", 71), check("e2e (chromium)", 72)];
+                    pr.failing_checks =
+                        vec![check("lint", 71, true), check("e2e (chromium)", 72, false)];
                     pr.files = [
                         "src/cli/args.rs",
                         "src/cli/complete.rs",
@@ -679,6 +681,7 @@ pub(crate) static SCENES: &[Scene] = &[
                 .map(|(name, run)| model::Check {
                     name: (*name).into(),
                     url: format!("https://github.com/acme/cli/actions/runs/{run}/job/1"),
+                    required: Some(run == 71),
                 })
                 .collect();
             pr.files = [
