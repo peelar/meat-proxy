@@ -52,7 +52,7 @@ pub(crate) fn gh_command() -> Command {
 /// sync, which waits for the one before it.
 const GH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-trait RunGh {
+pub(crate) trait RunGh {
     /// Runs gh to the end and returns what it printed, or stops it after `GH_TIMEOUT`.
     fn run_gh(&mut self) -> Result<std::process::Output, String>;
 }
@@ -479,6 +479,7 @@ const PR_FIELDS: &str = r#"
       isDraft
       createdAt
       updatedAt
+      baseRefOid
       baseRefName
       headRepository { nameWithOwner }
       headRefName
@@ -490,6 +491,7 @@ const PR_FIELDS: &str = r#"
       bodyText
       body
       labels(first: 6) { nodes { name } }
+      changedFiles
       files(first: $files) { nodes { path } }
       state
       mergeable
@@ -497,7 +499,8 @@ const PR_FIELDS: &str = r#"
       autoMergeRequest { enabledAt }
       viewerCanEnableAutoMerge
       viewerCanUpdateBranch
-      viewerLatestReview { submittedAt }
+      viewerLatestReview { submittedAt state commit { oid } }
+      comments(last: 1) { nodes { updatedAt author { login } } }
       repository { nameWithOwner isArchived isPrivate viewerDefaultMergeMethod defaultBranchRef { name } }
       reviewDecision
       reviewRequests(first: 20) {
@@ -535,7 +538,7 @@ const PR_FIELDS: &str = r#"
         pageInfo { hasPreviousPage }
         nodes {
           isResolved
-          comments(last: 1) { nodes { author { __typename login } } }
+          comments(last: 1) { nodes { id url bodyText updatedAt author { __typename login } } }
         }
       }
       commits(last: 1) {
@@ -817,7 +820,8 @@ fn asked(node: &serde_json::Value, login: &str) -> Option<Ask> {
 /// GitHub's aggregate can stay FAILURE after a cancelled or failed run is replaced by a
 /// successful one. Use the latest attempt of each job, keeping different apps and workflows
 /// separate even when they use the same job name. A partial response still needs the rollup.
-fn ci_checks(node: &serde_json::Value) -> (CiStatus, Vec<Check>) {
+type CheckSummary = (CiStatus, Vec<Check>, Vec<(String, String)>);
+fn ci_checks(node: &serde_json::Value) -> CheckSummary {
     let rollup = &node["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
     let aggregate = match rollup["state"].as_str() {
         Some("SUCCESS") => CiStatus::Passing,
@@ -826,7 +830,7 @@ fn ci_checks(node: &serde_json::Value) -> (CiStatus, Vec<Check>) {
         _ => CiStatus::None,
     };
     let Some(contexts) = rollup["contexts"]["nodes"].as_array() else {
-        return (aggregate, Vec::new());
+        return (aggregate, Vec::new(), Vec::new());
     };
     let mut latest: Vec<&serde_json::Value> = Vec::new();
     for context in contexts {
@@ -858,6 +862,7 @@ fn ci_checks(node: &serde_json::Value) -> (CiStatus, Vec<Check>) {
     let mut out: Vec<Check> = Vec::new();
     let mut pending = false;
     let mut failing = false;
+    let mut results = std::collections::BTreeMap::new();
     for context in latest {
         // A check run has a conclusion and a status context a state; one of the two is set.
         let (name, verdict, url) = if context["__typename"].as_str() == Some("CheckRun") {
@@ -873,6 +878,17 @@ fn ci_checks(node: &serde_json::Value) -> (CiStatus, Vec<Check>) {
                 &context["targetUrl"],
             )
         };
+        if let Some(name) = name.as_str() {
+            let status = if context["status"].as_str().is_some_and(|s| s != "COMPLETED") {
+                "PENDING"
+            } else {
+                verdict.as_str().unwrap_or("PENDING")
+            };
+            results
+                .entry(name.to_owned())
+                .and_modify(|v| *v = None)
+                .or_insert(Some(status.to_owned()));
+        }
         let failed = matches!(
             verdict.as_str(),
             Some("FAILURE" | "ERROR" | "TIMED_OUT" | "STARTUP_FAILURE" | "ACTION_REQUIRED")
@@ -918,7 +934,15 @@ fn ci_checks(node: &serde_json::Value) -> (CiStatus, Vec<Check>) {
     } else {
         CiStatus::Passing
     };
-    (status, out)
+    let evidence = if truncated || contexts.iter().any(|c| c.is_null()) {
+        vec![]
+    } else {
+        results
+            .into_iter()
+            .filter_map(|(name, state)| Some((name, state?)))
+            .collect()
+    };
+    (status, out, evidence)
 }
 
 /// Review threads still open whose last comment is neither the author's nor a bot's: the ones
@@ -1194,7 +1218,7 @@ fn parse_graphql_pr(
         _ => ReviewState::None,
     };
 
-    let (ci_status, failing_checks) = ci_checks(node);
+    let (ci_status, failing_checks, check_results) = ci_checks(node);
 
     let mut reviewers = Vec::new();
     if let Some(reqs) = node
@@ -1305,7 +1329,7 @@ fn parse_graphql_pr(
         number,
         title,
         url,
-        author,
+        author: author.clone(),
         ownership,
         is_draft,
         review_state,
@@ -1363,7 +1387,9 @@ fn parse_graphql_pr(
                     .collect()
             })
             .unwrap_or_default(),
-        private_repo: node["repository"]["isPrivate"].as_bool().unwrap_or(false),
+        private_repo: node["repository"]["isPrivate"].as_bool().unwrap_or(true),
+        changed_files: node["changedFiles"].as_u64().map(|n| n as usize),
+        judge_patch: String::new(),
         files: node["files"]["nodes"]
             .as_array()
             .map(|files| {
@@ -1374,9 +1400,49 @@ fn parse_graphql_pr(
             })
             .unwrap_or_default(),
         failing_checks,
+        check_results,
         can_update_branch: node["viewerCanUpdateBranch"].as_bool() == Some(true),
         unanswered_threads,
         asked: None,
+        base_oid: node["baseRefOid"].as_str().unwrap_or_default().into(),
+        base_name: node["baseRefName"].as_str().unwrap_or_default().into(),
+        reviewed_oid: node["viewerLatestReview"]["commit"]["oid"]
+            .as_str()
+            .unwrap_or_default()
+            .into(),
+        viewer_approved: node["viewerLatestReview"]["state"] == "APPROVED",
+        feedback_at: node["comments"]["nodes"][0]["updatedAt"]
+            .as_str()
+            .unwrap_or_default()
+            .into(),
+        feedback: node["reviewThreads"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["isResolved"] == false)
+            .map(|t| &t["comments"]["nodes"][0])
+            .filter_map(|c| {
+                let who = c["author"]["login"].as_str()?;
+                if who == author
+                    || crate::sections::is_bot(who)
+                    || c["author"]["__typename"] == "Bot"
+                {
+                    return None;
+                }
+                Some((
+                    format!("{}-{}", c["id"], c["updatedAt"]),
+                    format!(
+                        "@{who}  {}",
+                        c["bodyText"]
+                            .as_str()?
+                            .chars()
+                            .take(360)
+                            .collect::<String>()
+                    ),
+                    c["url"].as_str()?.to_owned(),
+                ))
+            })
+            .collect(),
         head_oid: node["headRefOid"].as_str().unwrap_or_default().to_owned(),
         last_commit_at: node["commits"]["nodes"][0]["commit"]["committedDate"]
             .as_str()
@@ -1424,7 +1490,35 @@ pub fn set_auto_merge(
     ))
 }
 
-/// OPEN, MERGED or CLOSED, for a pull request that has left the lists.
+/// Preflight writes whose API cannot atomically check the merge target.
+pub fn verify_target(pr: &PullRequest, advance: bool) -> Result<(), String> {
+    require_head(&pr.head_oid)?;
+    let out = gh_command()
+        .args([
+            "pr",
+            "view",
+            &pr.url,
+            "--json",
+            "state,headRefOid,baseRefName,reviewDecision,isDraft,mergeStateStatus",
+        ])
+        .run_gh()?;
+    if !out.status.success() {
+        return Err(gh_error(&out, "Could not verify the current revision"));
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+    if v["state"] != "OPEN"
+        || v["headRefOid"] != pr.head_oid
+        || v["baseRefName"] != pr.base_name
+        || (advance
+            && (v["isDraft"] != false
+                || v["reviewDecision"] != "APPROVED"
+                || v["mergeStateStatus"] != "CLEAN"))
+    {
+        return Err("The branch, target or merge requirements changed. Refresh first.".into());
+    }
+    Ok(())
+}
+
 pub fn pr_state(url: &str) -> Result<String, String> {
     let out = gh_command()
         .args(["pr", "view", url, "--json", "state", "-q", ".state"])
@@ -1678,6 +1772,17 @@ mod tests {
     }
 
     #[test]
+    fn evidence_uses_the_latest_attempt_and_omits_ambiguous_names() {
+        let mut last = check_run(22, Some("SUCCESS"));
+        let first = check_run(18, Some("FAILURE"));
+        assert_eq!(
+            ci_checks(&pr_with_checks(vec![first.clone(), last.clone()])).2,
+            vec![("E2E".to_owned(), "SUCCESS".to_owned())]
+        );
+        last["checkSuite"]["app"]["id"] = json!("another");
+        assert!(ci_checks(&pr_with_checks(vec![first, last])).2.is_empty());
+    }
+    #[test]
     fn the_latest_attempt_can_be_pending_cancelled_or_failing() {
         for (conclusion, expected) in [
             (None, CiStatus::Pending),
@@ -1692,7 +1797,7 @@ mod tests {
                 check_run(10, Some("FAILURE")),
                 check_run(20, conclusion),
             ]);
-            let (status, failed) = ci_checks(&node);
+            let (status, failed, _) = ci_checks(&node);
             assert_eq!(status, expected, "{conclusion:?}");
             assert_eq!(failed.len(), usize::from(expected == CiStatus::Failing));
             if let Some(check) = failed.first() {
@@ -1706,7 +1811,7 @@ mod tests {
         for path in ["/checkSuite/app/id", "/checkSuite/workflowRun/workflow/id"] {
             let mut other = check_run(20, Some("SUCCESS"));
             *other.pointer_mut(path).unwrap() = json!("other");
-            let (status, failed) =
+            let (status, failed, _) =
                 ci_checks(&pr_with_checks(vec![check_run(10, Some("FAILURE")), other]));
             assert_eq!(status, CiStatus::Failing);
             assert_eq!(failed[0].name, "E2E");
@@ -1728,7 +1833,7 @@ mod tests {
                     "targetUrl": "https://ci.example.com/1"
                 }),
             ]);
-            let (status, failed) = ci_checks(&node);
+            let (status, failed, _) = ci_checks(&node);
             assert_eq!(status, expected);
             assert_eq!(failed.len(), usize::from(expected == CiStatus::Failing));
         }
@@ -1794,7 +1899,7 @@ mod tests {
                 { "author": { "login": "kai" }, "state": "CHANGES_REQUESTED", "submittedAt": "2026-11-09T00:00:00Z", "commit": { "oid": "h1" } },
                 { "author": { "login": "mira" }, "state": "CHANGES_REQUESTED", "submittedAt": "2026-11-09T00:00:00Z", "commit": { "oid": "h2" } },
             ] },
-            "viewerLatestReview": { "submittedAt": "2026-11-10T00:00:00Z" },
+            "viewerLatestReview": { "submittedAt": "2026-11-10T00:00:00Z", "commit":{"oid":"h1"} },
             "asks": { "nodes": [
                 { "createdAt": "2026-11-05T00:00:00Z", "requestedReviewer": { "login": "Me" } },
                 { "createdAt": "2026-11-12T00:00:00Z", "requestedReviewer": { "login": "me" } },
@@ -1826,6 +1931,7 @@ mod tests {
             true,
         )
         .unwrap();
+        assert_eq!(pr.reviewed_oid, "h1");
         assert!(pr.can_update_branch);
         assert_eq!(pr.unanswered_threads, Some(1));
         assert_eq!(pr.due_for_another_look(), ["kai"]);

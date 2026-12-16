@@ -386,9 +386,17 @@ pub struct PullRequest {
     /// Paths of the changed files (the first few dozen), for the decision model; not stored.
     #[serde(skip)]
     pub files: Vec<String>,
+    #[serde(skip)]
+    pub changed_files: Option<usize>,
+    /// Present only on the short-lived copy passed to the decision model.
+    #[serde(skip)]
+    pub judge_patch: String,
     /// The checks that failed on the last commit (the first few), fetched on every sync.
     #[serde(skip)]
     pub failing_checks: Vec<Check>,
+    /// Latest results by name. Ambiguous names and partial responses are excluded.
+    #[serde(skip)]
+    pub check_results: Vec<(String, String)>,
     /// GitHub would let the user bring the branch up to date with its base: it is behind, and they
     /// may push to it.
     #[serde(skip)]
@@ -405,6 +413,18 @@ pub struct PullRequest {
     /// known. A new commit is a new round for reviewers.
     #[serde(skip)]
     pub head_oid: String,
+    #[serde(skip)]
+    pub base_oid: String,
+    #[serde(skip)]
+    pub base_name: String,
+    #[serde(skip)]
+    pub reviewed_oid: String,
+    #[serde(skip)]
+    pub viewer_approved: bool,
+    #[serde(skip)]
+    pub feedback: Vec<(String, String, String)>, // comment id, excerpt, link
+    #[serde(skip)]
+    pub feedback_at: String,
     #[serde(skip)]
     pub last_commit_at: String,
     /// People asked to review right now, by login (teams aside).

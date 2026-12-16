@@ -21,12 +21,16 @@ mod reorder;
 mod sections;
 mod stacks;
 
+mod changes;
 mod effects;
 mod judge_eval;
+mod reviewer;
 mod scenes;
 mod state;
+mod triage;
 mod ui;
 mod update;
+mod workflow;
 
 use effects::*;
 use judge_eval::*;
@@ -421,11 +425,16 @@ mod tests {
         state.prs = scenes::demo_prs();
         let mut pr = state.prs.iter().find(|p| p.number == 904).unwrap().clone();
         pr.external = false;
-        assert_eq!(section_name(&state, &pr).as_deref(), Some("Review these"));
+        pr.files = vec!["src/user.rs".into()];
+        pr.changed_files = Some(1);
+        pr.head_oid = "head".into();
+        pr.additions = 30;
+        pr.deletions = 0;
+        assert_eq!(section_name(&state, &pr).as_deref(), Some("Quick look"));
         // Size is a plain rule and needs no model.
         let mut huge = pr.clone();
         huge.additions = 600;
-        assert_eq!(section_name(&state, &huge).as_deref(), Some("Big reviews"));
+        assert_eq!(section_name(&state, &huge).as_deref(), Some("Needs you"));
         // The model's answers apply, in the order of the sections.
         state.ai.feature = true;
         state.ai.enabled = true;
@@ -433,29 +442,26 @@ mod tests {
             pr.id.clone(),
             said(&[("reading", 0.05), ("urgent", 0.02)], "m"),
         );
-        assert_eq!(
-            section_name(&state, &pr).as_deref(),
-            Some("Approve at will")
-        );
+        assert_eq!(section_name(&state, &pr).as_deref(), Some("Quick look"));
         state
             .ai
             .judgments
             .insert(huge.id.clone(), said(&[("reading", 0.02)], "m"));
         assert_eq!(
             section_name(&state, &huge).as_deref(),
-            Some("Big reviews"),
+            Some("Needs you"),
             "big is never approved on sight"
         );
         state.ai.judgments.insert(
             pr.id.clone(),
-            said(&[("reading", 0.05), ("urgent", 0.7)], "m"),
+            said(&[("reading", 0.05), ("decision", 0.7)], "m"),
         );
-        assert_eq!(section_name(&state, &pr).as_deref(), Some("Do first"));
+        assert_eq!(section_name(&state, &pr).as_deref(), Some("Needs you"));
         state
             .ai
             .judgments
             .insert(pr.id.clone(), said(&[("reading", 0.9)], "m"));
-        assert_eq!(section_name(&state, &pr).as_deref(), Some("Read carefully"));
+        assert_eq!(section_name(&state, &pr).as_deref(), Some("Needs you"));
         // Mine are never moved by a question: they keep their own sections.
         let mine = state
             .prs
@@ -481,29 +487,29 @@ mod tests {
             .find(|p| p.number == 904)
             .unwrap();
         review.external = false;
+        review.head_oid = "head".into();
+        review.files = vec!["src/user.rs".into()];
+        review.changed_files = Some(1);
         review.additions = 300;
         state
             .ai
             .judgments
-            .insert(review.id.clone(), said(&[("urgent", 0.9)], "gpt"));
+            .insert(review.id.clone(), said(&[("decision", 0.9)], "gpt"));
         // A model's answer counts while sorting by AI, and not once the user picks rules.
         assert!(state.smart_active());
-        assert_eq!(section_name(&state, &review).as_deref(), Some("Do first"));
+        assert_eq!(section_name(&state, &review).as_deref(), Some("Needs you"));
         state.toggle_smart_sort();
         assert!(!state.smart_active());
         assert_eq!(
             section_name(&state, &review).as_deref(),
-            Some("Review these")
+            Some("Unclassified")
         );
-        // A rule needs no model: a bot's bump is approved at will either way, saved or not.
+        // Author identity alone cannot qualify a PR for LGTM.
         let mut bump = review.clone();
         bump.id = "acme/cli#950".into();
         bump.author = "dependabot".into();
         bump.title = "Bump serde from 1.0.1 to 1.0.2".into();
-        assert_eq!(
-            section_name(&state, &bump).as_deref(),
-            Some("Approve at will")
-        );
+        assert_eq!(section_name(&state, &bump).as_deref(), Some("Unclassified"));
         // Behind the flag: with it off nothing is asked and the answers saved earlier are ignored.
         state.ai.feature = false;
         assert!(!state.smart_available() && !state.smart_active());
@@ -548,6 +554,7 @@ mod tests {
         assert_ne!(state.layout.fingerprint, before);
         // A snapshot saved under the old layout does not bring its order back.
         let mut snap = db::AppSnapshot {
+            workflow: Default::default(),
             group_order: vec![3, 1, 0],
             layout_key: Some(before),
             ..Database::open_in_memory().unwrap().load_snapshot().unwrap()
@@ -595,7 +602,7 @@ mod tests {
         let pr = state.prs.iter().find(|p| p.number == 920).unwrap().clone();
         let counted = |s: &App| s.prs.iter().filter(|p| s.needs_you(p, now)).count();
         let before = counted(&state);
-        assert_eq!(section_name(&state, &pr).as_deref(), Some("Review these"));
+        assert_eq!(section_name(&state, &pr).as_deref(), Some("Unclassified"));
         state.toggle_ignore(&pr.id);
         // It is still listed, but under Ignored, last, and no longer counts as needing you.
         assert_eq!(section_name(&state, &pr).as_deref(), Some("Ignored"));
@@ -608,7 +615,7 @@ mod tests {
         assert!(!state.is_ignored_url("https://github.com/acme/engine/pull/921"));
         // Stop ignoring puts it back, and the choice survives a restart.
         state.toggle_ignore(&pr.id);
-        assert_eq!(section_name(&state, &pr).as_deref(), Some("Review these"));
+        assert_eq!(section_name(&state, &pr).as_deref(), Some("Unclassified"));
         let db = Database::open_in_memory().unwrap();
         db.set_ignored("a/b#1", true).unwrap();
         db.set_ignored("a/b#2", true).unwrap();

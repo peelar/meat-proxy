@@ -383,6 +383,89 @@ fn run_scene(s: &mut App, name: &str) {
 }
 
 pub(crate) static SCENES: &[Scene] = &[
+    ("triage", |s| triage_preview(s, false)),
+    ("triage-focused", |s| {
+        triage_preview(s, false);
+        s.reviews.focused = true;
+        s.desk.selected = Some(s.prs[2].id.clone());
+        s.desk.hints = true;
+    }),
+    ("decision", |s| triage_preview(s, true)),
+    ("description-expanded", |s| {
+        triage_preview(s, true);
+        let pr = &mut s.prs[0];
+        pr.description.push_str(
+            "\n\n**Testing**\n\nSimulate a timeout and check that checkout retries once.",
+        );
+        pr.body
+            .push_str("\n\nTesting\n\nSimulate a timeout and check that checkout retries once.");
+        let key = s.review_key(&s.prs[0]);
+        s.desk.data.history.records.get_mut(&s.prs[0].id).unwrap()[0].key = key;
+    }),
+    ("brief-draft", |s| {
+        run_scene(s, "brief-diff");
+        let p = &s.prs[0];
+        s.reviews.drafting = Some((p.id.clone(), p.head_oid.clone()));
+        s.review_draft = TextEdit::new(ui::request_changes::draft(s, p));
+    }),
+    ("review-evidence", |s| {
+        run_scene(s, "brief-diff");
+        s.reviews
+            .open_reviews
+            .insert(s.prs[0].id.clone(), s.review_key(&s.prs[0]));
+    }),
+    ("brief-ask", |s| {
+        run_scene(s, "review-evidence");
+        s.reviews.editing = Some(s.prs[0].id.clone());
+    }),
+    ("brief-history", |s| {
+        triage_preview(s, false);
+        s.desk.activity = true;
+    }),
+    ("brief-queue", |s| {
+        triage_preview(s, false);
+        s.prs.retain(|p| matches!(p.number, 419 | 420));
+        for p in &mut s.prs {
+            p.description = if p.number == 419 {
+                "Stop retrying webhook delivery after five failed attempts."
+            } else {
+                "Update French wording for shipping and billing addresses at checkout."
+            }
+            .into();
+            p.body = p.description.clone();
+            s.expanded.insert(p.id.clone());
+        }
+    }),
+    ("brief-own", |s| {
+        triage_preview(s, false);
+        s.prs.retain(|p| p.number == 419);
+        let p = &mut s.prs[0];
+        p.ownership = Ownership::Mine;
+        p.author = "you".into();
+        p.description = "Stop retrying webhook delivery after five failed attempts.".into();
+        p.body = p.description.clone();
+        p.ci_status = CiStatus::Failing;
+        p.failing_checks = vec![model::Check {
+            name: "Webhook integration tests".into(),
+            url: p.url.clone(),
+            required: Some(true),
+        }];
+        p.merge_readiness = model::MergeReadiness::NeedsReview;
+        s.expanded.insert(p.id.clone());
+    }),
+    ("brief-diff", |s| {
+        triage_preview(s, true);
+        let p = &s.prs[0];
+        let data = serde_json::json!({"files":[{"filename":"payments/authorize.py","additions":3,"deletions":0,"patch":"@@ -140,2 +140,5 @@ def authorize(order):\n     try:\n         return gateway.charge(order, key)\n+    except TimeoutError:\n+        retry_key = new_key()\n+        return gateway.charge(order, retry_key)"}]});
+        s.desk.viewer = Some(changes::Viewer {
+            focus: Some(("payments/authorize.py".into(), 142)),
+            id: p.id.clone(),
+            range: changes::Range::current(p, None),
+            result: Some(changes::parse(&p.id, &data, "Full PR")),
+            filter: Default::default(),
+            limit: 160,
+        });
+    }),
     ("onboarding", |s| {
         s.loading = false;
         s.sync_status = SyncStatus::NeedsAuth {
@@ -409,6 +492,116 @@ pub(crate) static SCENES: &[Scene] = &[
         s.page = Page::Inbox;
     }),
     // A failed Fix whose agent printed long lines, and an outcome that is not an error.
+    ("review-round", |s| {
+        run_scene(s, "inbox");
+        s.pace_enabled = false;
+        s.prs.truncate(1);
+        let p = &mut s.prs[0];
+        p.head_oid = "a".repeat(40);
+        p.base_name = "main".into();
+        p.reviewed_oid = "b".repeat(40);
+        p.asked = Some(model::Ask {
+            again: true,
+            ..Default::default()
+        });
+        s.desk.selected = Some(p.id.clone());
+        s.desk.hints = true;
+        s.expanded.insert(p.id.clone());
+        let data = serde_json::json!({"files":[{"filename":"metal/layer.rs","additions":1,"deletions":1,"patch":"@@ -24,3 +24,3 @@ fn draw() {\n     bind();\n-    flush();\n+    flush_once();\n }"}]});
+        s.desk.viewer = Some(changes::Viewer {
+            focus: None,
+            id: p.id.clone(),
+            range: changes::Range::current(p, Some(p.reviewed_oid.clone())),
+            result: Some(changes::parse(&p.id, &data, "Since my review")),
+            filter: Default::default(),
+            limit: 160,
+        });
+    }),
+    ("review-stale", |s| {
+        run_scene(s, "review-round");
+        s.prs[0].head_oid = "c".repeat(40);
+    }),
+    ("draft-stack", |s| {
+        run_scene(s, "inbox");
+        s.pace_enabled = false;
+        s.prs.truncate(2);
+        for pr in &mut s.prs {
+            pr.ownership = Ownership::Mine;
+            pr.author = "mira".into();
+            pr.is_draft = true;
+            pr.idle_hours = 120;
+            pr.opened_hours = 120;
+        }
+    }),
+    ("review-stack", |s| {
+        run_scene(s, "inbox");
+        s.pace_enabled = false;
+        s.prs.truncate(2);
+        s.prs[0].base_name = "main".into();
+        s.prs[0].head_oid = "c".repeat(40);
+        let p = &mut s.prs[1];
+        p.head_oid = "d".repeat(40);
+        p.base_name = p.stack_base.clone().unwrap();
+        p.merge_readiness = model::MergeReadiness::NeedsReview;
+        p.reviewers = vec!["kai".into()];
+        p.unreviewed_hours = 1;
+        p.requested_reviewers = vec!["kai".into()];
+        p.feedback = vec![(
+            "c".into(),
+            "@kai  Does this cover a cached baseline of zero?".into(),
+            p.url.clone(),
+        )];
+        p.check_results = vec![("Unit tests".into(), "SUCCESS".into())];
+        s.desk.data.fixes.insert(
+            p.id.clone(),
+            workflow::Fix {
+                before: "e".repeat(40),
+                after: p.head_oid.clone(),
+                provider: "Codex".into(),
+                report: "Added a regression test for subpixel rounding. All 24 tests passed."
+                    .into(),
+                ci: "PASSING".into(),
+                original_checks: vec!["Unit tests".into()],
+            },
+        );
+        s.expanded.insert(p.id.clone());
+    }),
+    ("activity-recovery", |s| {
+        run_scene(s, "inbox");
+        s.pace_enabled = false;
+        s.desk.activity = true;
+        for (i, p) in s.prs.iter_mut().take(3).enumerate() {
+            p.head_oid = "a".repeat(40);
+            p.base_name = "main".into();
+            s.desk.data.jobs.push(workflow::Job {
+                id: p.id.clone(),
+                head: if i == 2 {
+                    "b".repeat(40)
+                } else {
+                    p.head_oid.clone()
+                },
+                base: "main".into(),
+                op: if i == 0 {
+                    workflow::Op::Approve
+                } else {
+                    workflow::Op::Update
+                },
+                automatic: i > 0,
+                status: if i == 1 {
+                    workflow::Status::Running
+                } else {
+                    workflow::Status::Failed
+                },
+                detail: if i == 0 {
+                    "GitHub could not accept this review.".into()
+                } else {
+                    "".into()
+                },
+                at: 0,
+            });
+        }
+        s.desk.data.interrupt();
+    }),
     ("banner-error", |s| {
         run_scene(s, "inbox");
         s.status_banner = Some(Notice::error(
@@ -788,3 +981,78 @@ pub(crate) static SCENES: &[Scene] = &[
         s.filter = InboxFilter::Inbox;
     }),
 ];
+
+/// Matching data for the inbox, expanded decision and focused approval previews.
+fn triage_preview(s: &mut App, detail: bool) {
+    run_scene(s, "inbox");
+    s.pace_enabled = false;
+    s.ai.judgments.clear();
+    let template = s.prs[0].clone();
+    s.prs=[
+        ("Retry checkout authorization after a timeout","payments/authorize.py",18,0.88),
+        ("Add a retry limit to webhook delivery","webhooks/send.py",8,0.32),
+        ("Update the French checkout translations","locales/fr.po",76,0.04),
+        ("Rename the shipping label helper","shipping/labels.py",26,0.18),
+        ("Document the local development setup","docs/setup.md",32,0.04),
+        ("Move customer validation into the resolver","graphql/customer.py",230,0.82),
+        ("Update the tax calculation strategy","tax/strategy.py",118,0.78),
+    ].into_iter().enumerate().map(|(i,(title,path,lines,reading))|{
+        let mut p=template.clone();
+        p.number=418+i as u64;p.id=format!("{}#{}",p.repo,p.number);
+        p.url=format!("https://github.com/{}/pull/{}",p.repo,p.number);
+        p.author=["kai","mira","kai","mira","kai","mira","kai"][i].into();
+        p.title=title.into();p.changed_files=Some(1);p.files=vec![path.into()];p.additions=lines;p.deletions=lines/2;
+        p.head_ref=format!("change-{}",p.number);p.base_name="main".into();
+        p.head_oid=format!("{:040x}",p.number);p.base_oid="b".repeat(40);
+        p.idle_hours=i as u64+1;p.opened_hours=p.idle_hours;
+        p.description=if i==0{"Retry a payment once when the gateway times out. This reduces failed checkouts on slow connections."}else{"Update the implementation and associated tests."}.into();
+        p.body=p.description.clone();
+        s.ai.judgments.insert(p.id.clone(),judge::Judgment{answers:std::collections::HashMap::from([("reading".into(),reading),("urgent".into(),0.05)]),by:"Jev".into(),fingerprint:String::new()});
+        p
+    }).collect();
+    for i in [0, 5] {
+        let p = &s.prs[i];
+        let key = s.review_key(p);
+        let report = if i == 0 {
+            triage::Report {
+                verdict: triage::Verdict::Concern,
+                summary: "Retrying can charge the customer twice.".into(),
+                findings: vec![triage::Finding {
+                    path: "payments/authorize.py".into(),
+                    line: 142,
+                    issue: "A timeout can arrive after the gateway captured the payment.".into(),
+                    action: "Reuse the same idempotency key on both attempts.".into(),
+                }],
+                resolved: vec![],
+            }
+        } else {
+            triage::Report {
+                verdict: triage::Verdict::Clean,
+                summary: "Validation and error codes are unchanged.".into(),
+                findings: vec![],
+                resolved: vec![],
+            }
+        };
+        s.desk.data.history.records.insert(
+            p.id.clone(),
+            vec![triage::Record {
+                head: p.head_oid.clone(),
+                key,
+                provider: "Codex".into(),
+                result: Ok(report),
+                answers: vec![],
+            }],
+        );
+    }
+    s.reviews.running.insert(s.prs[6].id.clone());
+    let a = &mut s.ai.judgments.get_mut(&s.prs[3].id).unwrap().answers;
+    for q in ["sensitive", "decision", "behavior", "context"] {
+        a.insert(q.into(), 0.01);
+    }
+    a.insert("_patch".into(), 1.);
+    a.insert("mechanical".into(), 0.99);
+    if detail {
+        s.prs.truncate(1);
+        s.expanded.insert(s.prs[0].id.clone());
+    }
+}

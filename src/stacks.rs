@@ -92,6 +92,80 @@ pub fn rows<'a>(visible: &[&'a PullRequest], inbox: &[PullRequest]) -> Vec<Stack
     result
 }
 
+/// Resolve dependencies against the entire sync, including parents in other sections.
+pub fn family<'a>(prs: &'a [PullRequest], id: &str) -> Vec<StackRow<'a>> {
+    let mut group = Vec::new();
+    for row in rows(&prs.iter().collect::<Vec<_>>(), prs) {
+        if row.depth == 0 {
+            if group.iter().any(|r: &StackRow| r.pr.id == id) {
+                break;
+            }
+            group.clear();
+        }
+        group.push(row);
+    }
+    if group.len() > 1 && group.iter().any(|r| r.pr.id == id) {
+        group
+    } else {
+        vec![]
+    }
+}
+
+pub fn enrollment(prs: &[PullRequest], id: &str) -> Option<crate::workflow::Advance> {
+    let group = family(prs, id);
+    let root = group.first()?.pr;
+    let item = group.iter().find(|r| r.pr.id == id)?;
+    let parent = group.iter().find(|r| Some(r.pr.number) == item.parent)?.pr;
+    let p = item.pr;
+    if root.base_name.is_empty()
+        || root.stack_base.is_some()
+        || p.head_oid.is_empty()
+        || p.is_draft
+        || p.ownership != crate::Ownership::Mine
+        || p.head_repo.as_deref() != Some(&p.repo)
+        || p.auto_merge == crate::model::AutoMerge::On
+    {
+        return None;
+    }
+    Some(crate::workflow::Advance {
+        head: p.head_oid.clone(),
+        parent: parent.url.clone(),
+        target: root.base_name.clone(),
+    })
+}
+
+pub fn consolidate(
+    prs: &[PullRequest],
+    events: &[crate::NotificationEvent],
+) -> Vec<crate::NotificationEvent> {
+    let mut groups = std::collections::BTreeMap::<String, Vec<&crate::NotificationEvent>>::new();
+    for e in events {
+        let root = prs
+            .iter()
+            .find(|p| p.url == e.pr_url)
+            .and_then(|p| family(prs, &p.id).first().map(|r| r.pr.id.clone()));
+        groups
+            .entry(root.unwrap_or_else(|| e.id.clone()))
+            .or_default()
+            .push(e);
+    }
+    groups
+        .into_iter()
+        .map(|(root, batch)| {
+            let mut event = batch[0].clone();
+            if batch.len() > 1 {
+                event.title = format!("{} updates in the {root} stack", batch.len());
+                event.body = batch
+                    .iter()
+                    .map(|e| e.title.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+            }
+            event
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

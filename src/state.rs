@@ -1,6 +1,7 @@
 //! The app's state: what it shows and remembers, and the actions that change it.
 
 use crate::*;
+use workflow::Op;
 
 /// How long a pressed Merge button waits for its confirming press.
 pub(crate) const ARMED_SECS: f32 = 4.0;
@@ -78,6 +79,13 @@ impl Notice {
 }
 
 pub struct App {
+    pub reviews: triage::Runtime,
+    pub review_input: TextEdit,
+    pub review_draft: TextEdit,
+    pub review_instructions: TextEdit,
+    pub review_paths: TextEdit,
+    pub review_limit: TextEdit,
+    pub desk: workflow::Desk,
     pub(crate) avatars: avatars::Avatars,
     pub(crate) settings_open: bool,
     pub(crate) logo: Option<rune::Image>,
@@ -325,9 +333,9 @@ impl<M, T: Send + 'static> RowJobs<M, T> {
 /// What the Pace panel's numbers depend on: how many events, the newest one's time, the minute.
 pub(crate) type PaceKey = (usize, i64, i64);
 
-/// The AI feature, apart from the rest of the app: hidden unless `MEAT_PROXY_AI=1`.
+/// The AI feature, apart from the rest of the app: hidden when `MEAT_PROXY_AI=0`.
 pub struct Ai {
-    /// The experimental AI feature is visible at all (`MEAT_PROXY_AI=1`).
+    /// Whether AI sorting settings are visible.
     pub feature: bool,
     /// Whether the decision model may be asked at all. Off until chosen: turning it on sends the
     /// description and changed file paths of review requests, private repositories included.
@@ -380,6 +388,13 @@ pub(crate) fn init() -> App {
     let headless_or_silent = std::env::var("MEAT_PROXY_SILENT_OS_NOTIFY").is_ok() || headless;
 
     App {
+        desk: Default::default(),
+        reviews: Default::default(),
+        review_input: TextEdit::new(""),
+        review_draft: TextEdit::new(""),
+        review_paths: TextEdit::new(""),
+        review_limit: TextEdit::new("10"),
+        review_instructions: TextEdit::new(""),
         avatars: avatars::Avatars::default(),
         settings_open: false,
         logo: None,
@@ -550,6 +565,15 @@ impl App {
 
     /// Loads what the last run saved: PRs, repositories, rules and every setting.
     pub fn apply_snapshot(&mut self, snap: db::AppSnapshot) {
+        self.desk.data = snap.workflow;
+        self.desk.data.interrupt();
+        self.review_paths = TextEdit::new(&self.history().settings.paths);
+        self.review_instructions = TextEdit::new(&self.history().settings.instructions);
+        self.review_limit = TextEdit::new(self.history().settings.cap().to_string());
+        let patch = self.history().settings.patch;
+        if let Some(cfg) = self.ai.config.as_mut() {
+            cfg.include_patch = patch;
+        }
         self.prs = snap.prs;
         self.repos = snap.repos;
         self.rules = snap.rules;
@@ -641,7 +665,13 @@ impl App {
 
     /// What a judgment says about this pull request, if one was made.
     pub fn judgment(&self, pr: &PullRequest) -> Option<&judge::Judgment> {
-        self.ai.judgments.get(&pr.id)
+        let j = self.ai.judgments.get(&pr.id)?;
+        if self.preview && j.fingerprint.is_empty() {
+            return Some(j);
+        }
+        let cfg = self.ai.config.as_ref()?;
+        let key = judge::cache_key(cfg, &self.layout.needed_questions());
+        (j.by == cfg.model && j.fingerprint == judge::fingerprint(pr, &key)).then_some(j)
     }
 
     /// Whether a model has anything to say here: a key is set, or verdicts were saved earlier.
@@ -665,10 +695,17 @@ impl App {
         let next = !self.smart_active();
         self.ai.smart_sort = Some(next);
         self.save_flag("smart_sort", next);
+        if next {
+            self.queue_judgments()
+        } else {
+            self.ai
+                .stop
+                .store(true, std::sync::atomic::Ordering::Relaxed)
+        }
     }
 
     /// What the sorting goes by: with AI, the model's answers or a rule's; with rules alone, only
-    /// what a rule can say (bots, tiny changes), whether or not it was saved.
+    /// locally verified information such as a complete list of documentation paths.
     pub(crate) fn answers_for(&self, pr: &PullRequest) -> std::collections::HashMap<String, f32> {
         match self.judgment(pr) {
             Some(j) if self.smart_active() || j.by == "rules" => j.answers.clone(),
@@ -734,7 +771,9 @@ impl App {
         if now == self.ai.applied || now.0.is_empty() || now.1.is_empty() {
             return false;
         }
-        let cfg = judge::JudgeConfig::from_fields(&now.0, &now.1, &now.2, self.ai.config.as_ref());
+        let mut cfg =
+            judge::JudgeConfig::from_fields(&now.0, &now.1, &now.2, self.ai.config.as_ref());
+        cfg.include_patch = self.history().settings.patch;
         if !self.preview && self.allow_os_side_effects {
             let _ = cfg.save();
         }
@@ -823,7 +862,8 @@ impl App {
 
     /// True while something the user started is still running on GitHub, which an update must not cut off.
     pub fn is_working(&self) -> bool {
-        self.approve_jobs.is_pending()
+        self.reviews.jobs.is_pending()
+            || self.approve_jobs.is_pending()
             || self.unblock_worker.is_pending()
             || self.merge_worker.is_pending()
             || self.resolve_worker.is_pending()
@@ -858,23 +898,39 @@ impl App {
             self.autonomy_reviewers,
             &self.autonomy_done,
         );
-        if planned.is_empty() {
-            return;
-        }
-        let jobs: Vec<(model::PullRequest, autonomy::Action)> = planned
+        let mut jobs: Vec<_> = planned
             .into_iter()
             .filter_map(|(id, action)| {
-                Some((self.prs.iter().find(|p| p.id == id)?.clone(), action))
+                let p = self.prs.iter().find(|p| p.id == id)?;
+                if self.desk.data.advance.contains_key(&id)
+                    || self
+                        .desk
+                        .data
+                        .jobs
+                        .iter()
+                        .any(|j| j.id == id && j.head == p.head_oid && j.op == action.op())
+                {
+                    return None;
+                }
+                Some((p.clone(), action))
             })
             .collect();
-        self.autonomy_worker.request((), move |()| {
-            jobs.into_iter()
-                .map(|(pr, action)| {
-                    let result = autonomy::perform(&pr, &action);
-                    (pr, action, result)
-                })
-                .collect()
-        });
+        for p in &self.prs {
+            if let Some(a) = self.desk.data.advance.get(&p.id)
+                && a.head == p.head_oid
+                && a.target == p.base_name
+                && workflow::stack_ready(p)
+                && !self
+                    .desk
+                    .data
+                    .jobs
+                    .iter()
+                    .any(|j| j.id == p.id && j.head == a.head && matches!(j.op, Op::Advance(_)))
+            {
+                jobs.push((p.clone(), autonomy::Action::Advance(a.parent.clone())));
+            }
+        }
+        self.dispatch_plans(jobs);
     }
 
     pub fn group_order_is_default(&self) -> bool {
@@ -901,6 +957,8 @@ impl App {
         let at = self.layout.section_of(&sections::Subject {
             pr,
             attention,
+            recommendation: (attention == PrAttention::IncomingAssigned)
+                .then(|| self.recommendation(pr).0),
             answers: &answers,
         })?;
         Some((at as u8, self.layout.sections[at].name.as_str()))
@@ -917,7 +975,8 @@ impl App {
 
     /// What the Inbox is about, whatever is typed in the search box.
     pub(crate) fn needs_you(&self, pr: &PullRequest, now: u64) -> bool {
-        !self.ignored.contains(&pr.id)
+        !self.desk.data.done.contains_key(&pr.id)
+            && !self.ignored.contains(&pr.id)
             && InboxFilter::Inbox.matches(pr, self.draft_stale_hours, self.open_stale_hours, now)
             && !self.hidden_from_inbox(pr, now)
     }
@@ -941,7 +1000,7 @@ impl App {
                     self.open_stale_hours,
                     now,
                 ));
-        listed && self.matches_search(pr)
+        listed && !self.desk.data.done.contains_key(&pr.id) && self.matches_search(pr)
     }
 
     /// After a sync: answer what cheap rules can, and send the model only what is left.
@@ -949,8 +1008,10 @@ impl App {
         let Some(cfg) = self.ai.config.clone() else {
             return;
         };
-        if !self.ai.feature
+        if !self.allow_os_side_effects
+            || !self.ai.feature
             || !self.ai.enabled
+            || self.ai.smart_sort == Some(false)
             || self.ai.off
             || self.preview
             || self.ai.worker.is_pending()
@@ -1044,7 +1105,21 @@ impl App {
         self.group_order = order;
     }
 
+    pub(crate) fn is_unclassified_group(&self, id: u8) -> bool {
+        self.layout
+            .sections
+            .get(usize::from(id))
+            .is_some_and(|s| s.name == "Unclassified")
+    }
+
     pub fn group_rank(&self, group: u8) -> usize {
+        // Keep the stored IDs stable, even for an order saved before these groups were pinned.
+        if self.is_unclassified_group(group) {
+            return usize::MAX;
+        }
+        if group == IGNORED_GROUP {
+            return usize::MAX - 1;
+        }
         self.group_order
             .iter()
             .position(|g| *g == group)
@@ -1078,6 +1153,12 @@ impl App {
         }
         self.normalize_group_order();
         let (moved, anchor) = (displayed[from], displayed[to]);
+        if [moved, anchor]
+            .iter()
+            .any(|&g| g == IGNORED_GROUP || self.is_unclassified_group(g))
+        {
+            return;
+        }
         self.group_order.retain(|g| *g != moved);
         if let Some(at) = self.group_order.iter().position(|g| *g == anchor) {
             self.group_order
@@ -1095,24 +1176,40 @@ impl App {
         if !pr.merge_readiness.is_ready() || !self.merging.is_empty() {
             return;
         }
-        let armed = self.merge_armed.as_ref().is_some_and(|(id, _)| id == pr_id);
+        let revision = (pr.head_oid.clone(), pr.base_name.clone());
+        let armed = self.merge_armed.as_ref().is_some_and(|(id, at)| {
+            id == pr_id
+                && at.elapsed().as_secs_f32() < ARMED_SECS
+                && self.desk.armed_revision == revision
+        });
         if !armed {
+            self.desk.armed_revision = revision;
             self.merge_armed = Some((pr_id.to_owned(), std::time::Instant::now()));
             return;
         }
         self.merge_armed = None;
+        let pr = pr.clone();
+        if pr.ownership != Ownership::Mine || pr.is_draft || !self.begin(&pr, Op::Merge, false) {
+            return;
+        }
         self.merging.push(pr_id.to_owned());
-        let (id, url, method, head) = (
-            pr.id.clone(),
-            pr.url.clone(),
-            pr.merge_method,
-            pr.head_oid.clone(),
-        );
-        self.merge_worker
-            .request((), move |()| (id, github::merge_pr(&url, method, &head)));
+        self.merge_worker.request((), move |()| {
+            let result = github::verify_target(&pr, false)
+                .and_then(|_| github::merge_pr(&pr.url, pr.merge_method, &pr.head_oid));
+            (pr.id, result)
+        });
     }
 
     pub fn toggle_expanded(&mut self, pr_id: &str) {
+        if self.desk.viewer.as_ref().is_some_and(|v| v.id == pr_id) {
+            self.desk.viewer = None;
+        }
+        self.reviews.open_reviews.remove(pr_id);
+        self.reviews.open_fixes.remove(pr_id);
+        self.reviews.fix_confirm = None;
+        self.desk.stack_confirm = None;
+        self.desk.selected = Some(pr_id.to_owned());
+        self.merge_armed = None;
         if !self.expanded.remove(pr_id) {
             self.expanded.insert(pr_id.to_owned());
         }
@@ -1120,7 +1217,27 @@ impl App {
 
     /// One press approves. Merge asks for a second press; an approval only adds a review.
     pub fn press_approve(&mut self, pr_id: &str) {
-        self.approve_with(pr_id, github::approve_pr);
+        if self
+            .reviews
+            .drafting
+            .as_ref()
+            .is_some_and(|(id, _)| id == pr_id)
+        {
+            self.expanded.insert(pr_id.to_owned());
+            self.status_banner = Some(Notice::info(
+                "Review draft open.",
+                "Finish or discard your draft before approving.",
+            ));
+            return;
+        }
+        if let Some(pr) = self.prs.iter().find(|p| p.id == pr_id).cloned()
+            && workflow::can_approve(&pr)
+            && !self.is_approving(pr_id)
+            && !self.approved.iter().any(|(id, _)| id == pr_id)
+            && self.begin(&pr, Op::Approve, false)
+        {
+            self.approve_with(pr_id, github::approve_pr);
+        }
     }
 
     /// Approve through `approve`, which tests swap for one that never reaches GitHub.
@@ -1158,6 +1275,9 @@ impl App {
         match what {
             Unblock::UpdateBranch if pr.can_update_branch => {
                 let (repo, number, head) = (pr.repo.clone(), pr.number, pr.head_oid.clone());
+                if !self.begin(&pr.clone(), Op::Update, false) {
+                    return;
+                }
                 self.unblock_worker.request((), move |()| {
                     (id, what, github::update_branch(&repo, number, &head))
                 });
@@ -1188,7 +1308,23 @@ impl App {
         let Some(prompt) = pr.agent_prompt() else {
             return;
         };
+        self.run_fix(pr_id, prompt)
+    }
+    pub fn run_fix(&mut self, pr_id: &str, prompt: String) {
+        if !self.agent_ready() || self.agent_running.is_some() {
+            return;
+        }
+        let Some(pr) = self
+            .prs
+            .iter()
+            .find(|p| p.id == pr_id && p.ownership == Ownership::Mine)
+        else {
+            return;
+        };
         let (pr, cfg) = (pr.clone(), self.agent.clone());
+        if !self.begin(&pr, Op::Fix, false) {
+            return;
+        }
         self.agent_running = Some(pr.id.clone());
         self.agent_worker.request((), move |()| {
             let result = agent::run(&pr, &prompt, &cfg);
@@ -1245,10 +1381,14 @@ impl App {
         let Some(pr) = self.prs.iter().find(|p| p.id == pr_id) else {
             return;
         };
-        let (url, method, head) = (pr.url.clone(), pr.merge_method, pr.head_oid.clone());
+        let pr = pr.clone();
+        if !self.begin(&pr, Op::Auto(enable), false) {
+            return;
+        }
         self.auto_merge_jobs
             .start(pr_id, enable, self.waker.as_ref(), move || {
-                github::set_auto_merge(&url, method, enable, &head)
+                github::verify_target(&pr, false)?;
+                github::set_auto_merge(&pr.url, pr.merge_method, enable, &pr.head_oid)
             });
     }
 
@@ -1709,5 +1849,44 @@ impl App {
             r.collapsed = !r.collapsed;
         }
         self.persist_repos();
+    }
+}
+
+#[cfg(test)]
+mod group_order_tests {
+    use super::*;
+
+    #[test]
+    fn unclassified_stays_last_across_saved_orders_dragging_and_reset() {
+        let mut s = init();
+        s.preview = true;
+        let unclassified = s
+            .layout
+            .sections
+            .iter()
+            .position(|g| g.name == "Unclassified")
+            .unwrap() as u8;
+        let assert_pinned = |s: &App| {
+            assert!(s.group_rank(IGNORED_GROUP) < s.group_rank(unclassified));
+            for id in s
+                .default_group_order()
+                .into_iter()
+                .filter(|id| *id != unclassified)
+            {
+                assert!(s.group_rank(id) < s.group_rank(IGNORED_GROUP));
+            }
+        };
+        assert_pinned(&s);
+        let mut snap = Database::open_in_memory().unwrap().load_snapshot().unwrap();
+        snap.layout_key = Some(s.layout.fingerprint.clone());
+        snap.group_order = vec![unclassified, 2, 1, 0];
+        s.apply_snapshot(snap);
+        assert_pinned(&s);
+        assert!(s.group_rank(2) < s.group_rank(1));
+        s.drop_group(&[2, 1, 0], 2, 0);
+        assert!(s.group_rank(0) < s.group_rank(2));
+        assert_pinned(&s);
+        s.reset_group_order();
+        assert_pinned(&s);
     }
 }

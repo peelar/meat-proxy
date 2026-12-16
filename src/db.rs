@@ -10,6 +10,7 @@ use crate::model::{
 
 #[derive(Clone, Debug)]
 pub struct AppSnapshot {
+    pub workflow: crate::workflow::Ledger,
     pub prs: Vec<PullRequest>,
     pub repos: Vec<RepoConfig>,
     pub rules: Vec<WatchRule>,
@@ -328,6 +329,19 @@ impl Database {
         }
 
         Ok(AppSnapshot {
+            workflow: self
+                .get_setting("workflow_v1")?
+                .map(|v| {
+                    serde_json::from_str(&v).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })
+                })
+                .transpose()?
+                .unwrap_or_default(),
             prs,
             repos,
             rules,

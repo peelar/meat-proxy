@@ -1525,6 +1525,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 name = "meat-proxy"
 version = "0.3.0"
 dependencies = [
+ "blake3",
  "block2 0.6.2",
  "chrono",
  "objc2 0.6.5",

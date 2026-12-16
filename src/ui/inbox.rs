@@ -124,9 +124,9 @@ fn sort_icons(s: &App, k: &Kit) -> El {
     let tip = if !available {
         "Sorted by rules. Turn on AI sorting in Settings to sort with a model."
     } else if ai {
-        "Sorted by alien intelligence: a model reads each review request. Click to sort by rules alone, with nothing sent to a model."
+        "Pause AI sorting. Deep reviews are managed separately in Settings."
     } else {
-        "Sorted by rules alone. Nothing is sent to a model. Click to sort with AI."
+        "AI sorting paused. Click to resume scoring."
     };
     let mut toggle = row()
         .key("sort-mode")
@@ -170,6 +170,7 @@ pub(crate) fn inbox_tools(s: &App, k: &Kit) -> El {
         .label("Filter")
         .width(Some(280.0))
         .on_pick(|s: &mut App, idx, _| {
+            s.reviews.focused = false;
             s.filter = InboxFilter::from_index(idx);
         })
         .build(k)
@@ -224,18 +225,24 @@ pub(crate) fn inbox_tools(s: &App, k: &Kit) -> El {
         )
 }
 
-// Matching the resting surface keeps the glyph quiet. Keyboard focus paints a
-// contrasting tile behind it even when the pointer is in another row.
-pub(crate) fn author_badge(s: &App, pr: &PullRequest, k: &Kit) -> El {
-    let size = 17.0;
-    let mut avatar = row()
+fn ownership_ink(k: &Kit, owner: Ownership) -> rune::Color {
+    let hue = if owner == Ownership::Mine {
+        295.0
+    } else {
+        240.0
+    };
+    rune::oklch(if k.dark { 0.84 } else { 0.45 }, 0.12, hue)
+}
+
+fn author_avatar(s: &App, pr: &PullRequest, k: &Kit, size: f32) -> El {
+    let avatar = row()
         .size(size, size)
         .radius(size / 2.0)
         .clip_rounded(size / 2.0)
         .center()
         .fill(k.c.layer_02)
         .a11y_hidden();
-    avatar = if let Some(image) = s.avatars.get(&pr.author) {
+    if let Some(image) = s.avatars.get(&pr.author) {
         avatar.child(el().size(size, size).pixels(image.pixels()))
     } else {
         let initial = pr
@@ -249,12 +256,16 @@ pub(crate) fn author_badge(s: &App, pr: &PullRequest, k: &Kit) -> El {
                 .font(TextStyle::new(10.0, 620.0))
                 .color(k.c.text_muted),
         )
-    };
+    }
+}
+
+pub(crate) fn author_badge(s: &App, pr: &PullRequest, k: &Kit) -> El {
+    let avatar = author_avatar(s, pr, k, 17.);
     let handle = format!("@{}", pr.author);
     let author = row().center_y().gap(5.0).help(handle.clone()).child(avatar);
     if pr.ownership == Ownership::Mine {
         let tint = rune::oklch(if k.dark { 0.29 } else { 0.94 }, 0.045, 295.0);
-        let ink = rune::oklch(if k.dark { 0.86 } else { 0.42 }, 0.12, 295.0);
+        let ink = ownership_ink(k, pr.ownership);
         author
             .pl(2.0)
             .pr(6.0)
@@ -274,6 +285,7 @@ pub(crate) fn author_badge(s: &App, pr: &PullRequest, k: &Kit) -> El {
 
 pub(crate) fn minimal_pr_row(s: &App, item: &stacks::StackRow, k: &Kit, show_repo: bool) -> El {
     let pr = item.pr;
+    s.desk.rows.borrow_mut().push(pr.id.clone());
     let c = &k.c;
     let att = pr.attention(
         s.draft_stale_hours,
@@ -352,6 +364,40 @@ pub(crate) fn minimal_pr_row(s: &App, item: &stacks::StackRow, k: &Kit, show_rep
         PrAttention::MyDraftActive => ("Draft".to_owned(), c.text_muted, ""),
         PrAttention::IncomingWatched => ("Watching".to_owned(), c.text_muted, ""),
     };
+    let incoming = att == PrAttention::IncomingAssigned && !s.ignored.contains(&pr.id);
+    let expanded = s.expanded.contains(&pr.id);
+    let (status, tone, why) = if incoming {
+        let (bucket, mut line) = s.recommendation(pr);
+        if !s.busy_review(&pr.id)
+            && let Some(report) = s.current_review(pr).and_then(|r| r.result.as_ref().ok())
+            && !report.actionable()
+        {
+            let (fast_bucket, reason) = triage::fast(pr, &s.answers_for(pr));
+            line = match bucket {
+                _ if bucket == fast_bucket => reason,
+                triage::Bucket::Needs => "Needs your judgment",
+                triage::Bucket::Lgtm => "No issues flagged",
+                triage::Bucket::Quick => "Quick check",
+                _ => "Review incomplete",
+            }
+            .into();
+        }
+        if line.chars().count() > 68 {
+            line = line.chars().take(65).collect();
+            line.push('…')
+        }
+        (
+            line,
+            match bucket {
+                triage::Bucket::Needs => c.warning.fg,
+                triage::Bucket::Lgtm => mint(k),
+                _ => c.text_muted,
+            },
+            "",
+        )
+    } else {
+        (status, tone, why)
+    };
     let pr_url_open = pr.url.clone();
     let id_toggle = pr.id.clone();
 
@@ -382,15 +428,50 @@ pub(crate) fn minimal_pr_row(s: &App, item: &stacks::StackRow, k: &Kit, show_rep
     if let Some(pill) = pace_pill(s, k, pr) {
         right_side = right_side.child(pill);
     }
-    if matches!(
-        att,
-        PrAttention::IncomingAssigned | PrAttention::IncomingViaTeam
-    ) && !pr.is_draft
+    if !pr.head_oid.is_empty() && s.page == Page::Inbox {
+        let icons = review::checkpoints(s, k, pr);
+        let id = pr.id.clone();
+        let changes = icon_action(&rune_kit::glyphs::FILE_CODE, "View changes (C)")
+            .on_press(move |s: &mut App| review::open_changes(s, &id))
+            .build(k)
+            .key(format!("changes-{}", pr.id));
+        right_side = right_side.child(
+            row()
+                .center_y()
+                .child(changes)
+                .child(icons)
+                .group_opacity(0., 1.),
+        );
+    }
+    if s.stale_diff(pr) {
+        let id = pr.id.clone();
+        right_side = right_side.child(
+            Button::new("Reload changes")
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut App| {
+                    if let Some(p) = s.prs.iter().find(|p| p.id == id).cloned() {
+                        let since = s.desk.viewer.as_ref().and_then(|v| v.range.since.clone());
+                        s.open_diff(&p, since)
+                    }
+                })
+                .build(k),
+        );
+    } else if workflow::can_approve(pr)
+        && s.reviews
+            .drafting
+            .as_ref()
+            .is_none_or(|(id, _)| id != &pr.id)
         && s.page == Page::Inbox
+        && (expanded
+            || !incoming
+            || pr.head_oid.is_empty()
+            || s.is_approving(&pr.id)
+            || s.recommendation(pr).0 == triage::Bucket::Lgtm)
     {
         right_side = right_side.child(approve_control(s, k, pr));
     }
-    if pr.ownership == Ownership::Mine && !pr.is_draft && s.page == Page::Inbox {
+    if !s.stale_diff(pr) && pr.ownership == Ownership::Mine && !pr.is_draft && s.page == Page::Inbox
+    {
         let unblock = unblock_control(s, k, pr, att);
         // In Unblock the status says why it cannot merge; a Merge button that can do nothing
         // only says it again.
@@ -427,17 +508,59 @@ pub(crate) fn minimal_pr_row(s: &App, item: &stacks::StackRow, k: &Kit, show_rep
                 .help(pr.age_detail()),
         )
         .child(el().size(1.0, 10.0).fill(c.border_base))
-        .child({
-            let label = text(status.clone()).font(k.ty.small_medium).color(tone);
-            if why.is_empty() {
-                label
-            } else {
-                label.help(why)
-            }
-        });
+        .child(
+            text(format!("+{} −{}", pr.additions, pr.deletions))
+                .font(k.ty.mono)
+                .color(c.text_muted),
+        );
+    if pr.ci_status != CiStatus::Failing {
+        metadata = metadata.child(
+            text(match pr.ci_status {
+                CiStatus::Passing => "CI passed",
+                CiStatus::Pending => "CI pending",
+                _ => "No CI result",
+            })
+            .font(k.ty.small)
+            .color(c.text_muted),
+        );
+    }
+    if !expanded
+        && pr.ownership == Ownership::Mine
+        && let Some(record) = s.current_review(pr)
+        && let Ok(report) = &record.result
+        && report.actionable()
+    {
+        let (label, ink) = review::verdict_label(k, report);
+        metadata = metadata.child(
+            row()
+                .center_y()
+                .gap(4.)
+                .help(format!("{} · {}", record.provider, report.summary))
+                .child(rune::icon(&BRAIN, 12.).color(ink))
+                .child(text(label).font(k.ty.small_medium).color(ink)),
+        );
+    }
+    if !expanded {
+        let label = text(status.clone())
+            .font(k.ty.small_medium)
+            .color(tone)
+            .truncate();
+        metadata = metadata.child(
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .child(label.help(if why.is_empty() {
+                    status.clone()
+                } else {
+                    why.into()
+                })),
+        );
+    }
     // A brain marks what the model judged; a rule's verdict needs none. In the Inbox the section
     // already says what it means, so the questions that came out yes are named only elsewhere.
-    if s.smart_active()
+    if !expanded
+        && !incoming
+        && s.smart_active()
         && let Some(judgment) = s.judgment(pr).filter(|j| j.by != "rules")
     {
         let fired = s.layout.fired(&judgment.answers);
@@ -461,15 +584,7 @@ pub(crate) fn minimal_pr_row(s: &App, item: &stacks::StackRow, k: &Kit, show_rep
             metadata = metadata.child(mark);
         }
     }
-    if let Some(parent) = item.parent {
-        metadata = metadata.child(
-            text(format!("↳ #{parent}"))
-                .font(k.ty.small)
-                .color(c.text_muted)
-                .help(format!("Stacked on #{parent}")),
-        );
-    }
-    for (label, tone, why) in blocker_chips(pr, &status, k) {
+    for (label, tone, why) in blocker_chips(pr, if expanded { "" } else { &status }, k) {
         let chip = text(label).font(k.ty.small_medium).color(tone);
         metadata = metadata.child(if why.is_empty() { chip } else { chip.help(why) });
     }
@@ -487,17 +602,20 @@ pub(crate) fn minimal_pr_row(s: &App, item: &stacks::StackRow, k: &Kit, show_rep
         .on_press(move |s: &mut App| s.toggle_expanded(&id_toggle))
         .child(
             rune::icon(
-                if item.depth == 0 {
+                if item.depth > 0 {
+                    &STACK_BRANCH
+                } else if pr.ownership == Ownership::Mine {
                     &PR_ICON
                 } else {
-                    &STACK_BRANCH
+                    &EYE
                 },
                 16.0,
             )
-            .color(if pr.is_draft {
-                c.text_faint
+            .color(ownership_ink(k, pr.ownership))
+            .help(if pr.ownership == Ownership::Mine {
+                "Your PR"
             } else {
-                c.text_muted
+                "Another author's PR"
             }),
         )
         .child(
@@ -542,12 +660,21 @@ pub(crate) fn minimal_pr_row(s: &App, item: &stacks::StackRow, k: &Kit, show_rep
             .offset(0.0, (1.0 - ease) * -10.0)
             .fill(mint(k).alpha(0.16 * glow * glow));
     }
+    if s.desk.selected.as_ref() == Some(&pr.id) {
+        line = line.fill(mint(k).alpha(0.10));
+        if s.desk.hints {
+            line = col().w_full().child(line).child(review::hints(s, k, pr))
+        }
+    }
     if s.expanded.contains(&pr.id) {
         let indent = 14.0 + 28.0 + item.depth.min(5) as f32 * 18.0;
-        return col()
-            .w_full()
-            .child(line)
-            .child(description(s, k, pr, indent));
+        return col().w_full().child(line).child(
+            if s.desk.viewer.as_ref().is_some_and(|v| v.id == pr.id) {
+                review::changes_view(s, k, pr, indent)
+            } else {
+                description(s, k, pr, indent)
+            },
+        );
     }
     line
 }
@@ -655,6 +782,12 @@ pub(crate) fn unblock_control(
     // The agent pushed a fix and nothing holds the pull request up now: say so where Fix was.
     if prompt.is_none()
         && s.agent_offered()
+        && (s.preview
+            || s.desk
+                .data
+                .fixes
+                .get(&pr.id)
+                .is_some_and(|f| f.after == pr.head_oid))
         && let Some((_, at)) = s.agent_fixed.iter().find(|(id, _)| *id == pr.id)
     {
         let (glyph, tone) = match s.agent.provider {
@@ -667,7 +800,7 @@ pub(crate) fn unblock_control(
             k,
             tone,
             glyph,
-            "Fixed",
+            "Pushed",
             Ink::Done(at.elapsed().as_secs_f32()),
             key,
         );
@@ -847,7 +980,10 @@ pub(crate) fn approve_control(s: &App, k: &Kit, pr: &PullRequest) -> El {
         .find(|(a, _)| *a == pr.id)
         .map(|(_, at)| at.elapsed().as_secs_f32());
     let busy = s.is_approving(&pr.id);
-    let (label, ink) = if let Some(age) = done {
+    let reviewed = pr.viewer_approved && pr.reviewed_oid == pr.head_oid;
+    let (label, ink) = if reviewed && done.is_none() {
+        ("Approved", Ink::Disabled)
+    } else if let Some(age) = done {
         ("Approved", Ink::Done(age))
     } else if busy {
         ("Approving…", Ink::Busy)
@@ -862,7 +998,7 @@ pub(crate) fn approve_control(s: &App, k: &Kit, pr: &PullRequest) -> El {
         ink,
         format!("approve-{}", pr.id),
     );
-    if done.is_none() && !busy {
+    if !reviewed && done.is_none() && !busy {
         button = button.on_press(move |s: &mut App| s.press_approve(&id));
     }
     let wrap = row()
@@ -873,6 +1009,7 @@ pub(crate) fn approve_control(s: &App, k: &Kit, pr: &PullRequest) -> El {
     // A review asked of you is what the row's status waits on, so it stays; a team's request
     // shows it while the row is hovered. Busy or done stays either way.
     if busy
+        || s.expanded.contains(&pr.id)
         || done.is_some()
         || pr.incoming_reason == model::IncomingReason::AssignedOrReviewRequested
     {
@@ -1117,6 +1254,7 @@ pub(crate) fn repository_actions(s: &App, k: &Kit, repo: &RepoConfig) -> El {
 
 pub(crate) fn document_inbox_view(s: &App, k: &Kit) -> El {
     let c = &k.c;
+    s.desk.rows.borrow_mut().clear();
     let ordered = s.ordered_repos();
 
     let mut doc = col()
@@ -1126,14 +1264,27 @@ pub(crate) fn document_inbox_view(s: &App, k: &Kit) -> El {
         .py(24.0)
         .gap(16.0);
     let now = current_epoch_hour();
-    let attention = s.prs.iter().filter(|p| s.needs_you(p, now)).count();
+    let (mine, incoming) =
+        s.prs
+            .iter()
+            .filter(|p| s.needs_you(p, now))
+            .fold((0, 0), |(mine, incoming), pr| match pr.ownership {
+                Ownership::Mine => (mine + 1, incoming),
+                Ownership::Theirs => (mine, incoming + 1),
+            });
+    let summary = format!(
+        "{} open  ·  {mine} of yours to move forward  ·  {incoming} to review",
+        s.prs.len()
+    );
     doc = doc
         .child(
             row()
                 .center_y()
                 .gap(12.0)
                 .child(brand(s, k))
-                .children(update_button(s, k)),
+                .children(update_button(s, k))
+                .child(el().grow(1.0))
+                .children((!s.desk.activity).then(|| review::tools(s, k))),
         )
         .child(
             row()
@@ -1144,13 +1295,7 @@ pub(crate) fn document_inbox_view(s: &App, k: &Kit) -> El {
                     if s.prs.is_empty() {
                         el()
                     } else {
-                        text(format!(
-                            "{} open  ·  {} need your thumb",
-                            s.prs.len(),
-                            attention
-                        ))
-                        .font(k.ty.body)
-                        .color(c.text_muted)
+                        text(summary).wrap().font(k.ty.body).color(c.text_muted)
                     },
                 ))
                 .child(
@@ -1165,6 +1310,7 @@ pub(crate) fn document_inbox_view(s: &App, k: &Kit) -> El {
                         .key("add-repo-open"),
                 ),
         )
+        .children(s.desk.activity.then(|| review::tools(s, k)))
         .children((s.pace_enabled && s.page == Page::Inbox).then(|| pace_panel(s, k)))
         .child(inbox_tools(s, k));
     if let Some(msg) = &s.status_banner {
@@ -1456,24 +1602,49 @@ pub(crate) fn flat_inbox(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let now = current_epoch_hour();
     let mut items: Vec<&PullRequest> = s.prs.iter().filter(|pr| s.in_inbox(pr, now)).collect();
-    let group = |pr: &PullRequest| {
-        s.action_group_of(
+    let mut groups = std::collections::HashMap::new();
+    let mut urgent = std::collections::HashSet::new();
+    for &pr in &items {
+        if let Some(g) = s.action_group_of(
             pr,
             pr.attention(s.draft_stale_hours, s.open_stale_hours, now),
-        )
-    };
-    // A pull request no section claims is not listed.
-    items.retain(|pr| group(pr).is_some());
+        ) {
+            groups.insert(pr.id.as_str(), g);
+            if s.answers_for(pr).get("urgent").is_some_and(|x| *x >= 0.6) {
+                urgent.insert(pr.id.as_str());
+            }
+        }
+    }
+    let group = |pr: &PullRequest| groups.get(pr.id.as_str()).copied();
+    items.retain(|pr| {
+        group(pr).is_some_and(|(_, name)| {
+            !s.reviews.focused
+                || (name == "LGTM"
+                    && workflow::can_approve(pr)
+                    && !s.is_approving(&pr.id)
+                    && !(pr.viewer_approved && pr.reviewed_oid == pr.head_oid)
+                    && !s.approved.iter().any(|(id, _)| id == &pr.id))
+        })
+    });
     // Ones auto-merge finished stay at the bottom of their section, faded, until cleared.
     let finished: Vec<&model::Tracked> = s
         .tracked
         .iter()
-        .filter(|t| t.state != model::TrackedState::Watching && s.matches_search(&t.pr))
+        .filter(|t| {
+            !s.reviews.focused
+                && t.state != model::TrackedState::Watching
+                && s.matches_search(&t.pr)
+        })
         .collect();
     items.sort_by(|a, b| {
         let rank = |pr: &PullRequest| group(pr).map_or(usize::MAX, |(id, _)| s.group_rank(id));
         rank(a)
             .cmp(&rank(b))
+            .then_with(|| {
+                urgent
+                    .contains(b.id.as_str())
+                    .cmp(&urgent.contains(a.id.as_str()))
+            })
             .then_with(|| a.external.cmp(&b.external))
             .then_with(|| a.idle_hours.cmp(&b.idle_hours))
             .then_with(|| a.id.cmp(&b.id))
@@ -1530,19 +1701,29 @@ pub(crate) fn flat_inbox(s: &App, k: &Kit) -> El {
         }
     }
     displayed.sort_by_key(|(p, _)| s.group_rank(*p));
-    // Ignored sits at the bottom and is not dragged, so it is left out of the drag order.
+    // Pinned sections follow draggable sections and never participate in a drop.
     let order: Vec<u8> = displayed
         .iter()
         .map(|(p, _)| *p)
-        .filter(|p| *p != IGNORED_GROUP)
+        .filter(|p| *p != IGNORED_GROUP && !s.is_unclassified_group(*p))
         .collect();
     let group_count = order.len();
     let dragging = s.group_reorder.dragging().is_some();
     for (index, (position, heading)) in displayed.iter().copied().enumerate() {
-        let in_group = items
+        let members = items
             .iter()
-            .filter(|pr| group(pr).is_some_and(|(id, _)| id == position))
-            .count();
+            .filter(|pr| group(pr).is_some_and(|(id, _)| id == position));
+        let in_group = members.clone().count();
+        // Custom sections may mix authors. Only label a section if every row agrees.
+        let mut rows = members.copied().chain(
+            finished
+                .iter()
+                .filter(|t| t.section == heading)
+                .map(|t| &t.pr),
+        );
+        let representative = rows
+            .next()
+            .filter(|first| rows.all(|pr| pr.ownership == first.ownership));
         let lifted = s.group_reorder.dragging() == Some(index);
         let is_ignored = position == IGNORED_GROUP;
         let folded = if is_ignored {
@@ -1608,7 +1789,37 @@ pub(crate) fn flat_inbox(s: &App, k: &Kit) -> El {
                         row()
                             .center_y()
                             .gap(8.0)
-                            .child(if is_ignored { el().size(20.0, 20.0) } else { grip })
+                            .child(if is_ignored || s.is_unclassified_group(position) {
+                                el().size(20.0, 20.0)
+                            } else {
+                                grip
+                            })
+                            .children(representative.filter(|_| !is_ignored).map(|pr| {
+                                let ink = ownership_ink(k, pr.ownership);
+                                if pr.ownership == Ownership::Mine {
+                                    row()
+                                        .size(22., 22.)
+                                        .center()
+                                        .label("Your PRs")
+                                        .help(format!("Your PRs · @{}", pr.author))
+                                        .child(if s.avatars.get(&pr.author).is_some() {
+                                            author_avatar(s, pr, k, 22.)
+                                        } else {
+                                            rune::icon(&PR_ICON, 18.).color(ink)
+                                        })
+                                } else {
+                                    row()
+                                        .center_y()
+                                        .gap(6.)
+                                        .child(rune::icon(&EYE, 17.).color(ink).a11y_hidden())
+                                        .child(
+                                            text("To review")
+                                                .font(TextStyle::new(13., 650.))
+                                                .color(ink),
+                                        )
+                                        .child(el().size(1., 12.).fill(c.border_base))
+                                }
+                            }))
                             .child(
                                 text(heading)
                                     .font(TextStyle::new(13.0, 650.0))
@@ -1621,15 +1832,20 @@ pub(crate) fn flat_inbox(s: &App, k: &Kit) -> El {
                             } else {
                                 el()
                             })
-                            .child(if s.smart_active()
-                                && s.layout.sections.get(usize::from(position)).is_some_and(sections::Section::uses_model)
-                            {
-                                rune::icon(&BRAIN, 13.0)
-                                    .color(model_ink(k))
-                                    .help("Sorted by alien intelligence: a model read each title and description")
-                            } else {
-                                el()
-                            }),
+                            .child(
+                                if s.smart_active()
+                                    && s.layout
+                                        .sections
+                                        .get(usize::from(position))
+                                        .is_some_and(sections::Section::uses_model)
+                                {
+                                    rune::icon(&BRAIN, 13.0).color(model_ink(k)).help(
+                                        "AI sorting enabled. Each row shows the evidence used.",
+                                    )
+                                } else {
+                                    el()
+                                },
+                            ),
                     ),
             )
             .child(el().w_full().h(1.0).fill(c.border_weak));
@@ -1736,7 +1952,7 @@ pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
 }
 
-pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, _: &mut Tx) -> bool {
+pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == rune::Key::Escape && s.intro.is_some() {
         s.intro = None;
         return true;
@@ -1757,5 +1973,5 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, _: &mut Tx) -> bool {
         s.sync_now();
         return true;
     }
-    false
+    review::key(s, ev, tx)
 }

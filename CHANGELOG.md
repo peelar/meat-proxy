@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- Distinguish your PRs from review requests in the inbox, see agent verdicts on your rows and find Unclassified at the bottom.
+
+- Open Changes to see blockers and review actions. Open a flagged AI concern to see evidence and suggested changes. Jump to the cited line or draft feedback for GitHub.
+
+- See which requests need your judgment, which need a quick look and which look routine. Press G to focus on LGTM and approve one PR at a time.
+- Ask Codex or Claude Code to review a PR, answer a question or remember a file-specific decision. Automatic reviews and sharing public patches with AI sorting are separate opt-ins.
+
+- Use Changes to see reviewers, feedback, failing checks and stack dependencies. Open the full diff or just the changes since your last review.
+- Mark files or individual changes reviewed. Unchanged sections stay reviewed across pushes.
+- Press / for keyboard hints, J and K to move, Space to preview and C to review changes.
+- Done for now clears a row until something changes. Later brings it back on the first sync after an hour, or sooner if something changes. Restore either from Activity.
+- Activity shows pending, failed and interrupted actions. Retry eligible failures or discard them after checking GitHub.
+- Inspect an agent’s commit, test report and subsequent checks from the pull request.
+- Opt in to merge a stack child after its parent lands, the child targets the intended branch, approval is in and checks pass. A new push cancels that permission.
+
 ## 0.3.27
 
 - A pull request whose failed checks aren't required to merge no longer shows under Unblock. Those failures show in amber, and the tooltip says they aren't required. When a required check fails, the status names that check.

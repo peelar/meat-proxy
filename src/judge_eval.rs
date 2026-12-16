@@ -94,6 +94,7 @@ pub(crate) fn judge_eval() {
             let at = layout.section_of(&sections::Subject {
                 pr,
                 attention: attention(pr),
+                recommendation: None,
                 answers: &j.answers,
             });
             (at, pr, j)

@@ -10,6 +10,7 @@ use crate::model::{AutoMerge, CiStatus, MergeReadiness, Ownership, PullRequest, 
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
+    Advance(String),
     /// Update branch, while the repository requires branches to be up to date before merging.
     UpdateBranch,
     /// Enable auto-merge on an approved pull request that only waits on its checks.
@@ -19,8 +20,18 @@ pub enum Action {
 }
 
 impl Action {
+    pub fn op(&self) -> crate::workflow::Op {
+        use crate::workflow::Op;
+        match self {
+            Self::Advance(url) => Op::Advance(url.clone()),
+            Self::UpdateBranch => Op::Update,
+            Self::EnableAutoMerge => Op::Auto(true),
+            Self::RerequestReview(w) => Op::Request(w.clone()),
+        }
+    }
     fn name(&self) -> &'static str {
         match self {
+            Action::Advance(_) => "advance",
             Action::UpdateBranch => "update-branch",
             Action::EnableAutoMerge => "auto-merge",
             Action::RerequestReview(_) => "rerequest",
@@ -31,6 +42,7 @@ impl Action {
     pub fn announce(&self, pr: &PullRequest) -> String {
         let name = format!("{}#{}", pr.repo, pr.number);
         match self {
+            Action::Advance(_) => format!("Advanced the stack with {name}"),
             Action::UpdateBranch => format!("Updated the branch of {name}"),
             Action::EnableAutoMerge => format!("Enabled auto-merge on {name}"),
             Action::RerequestReview(who) => {
@@ -113,11 +125,22 @@ pub fn plan(
 /// Does it on GitHub, through the GitHub CLI.
 pub fn perform(pr: &PullRequest, action: &Action) -> Result<(), String> {
     match action {
+        Action::Advance(parent) => {
+            if !crate::workflow::stack_ready(pr) || crate::github::pr_state(parent)? != "MERGED" {
+                return Err("Parent merge is unconfirmed. Check the stack.".into());
+            }
+            crate::github::verify_target(pr, true)?;
+            crate::github::merge_pr(&pr.url, pr.merge_method, &pr.head_oid)
+        }
         Action::UpdateBranch => crate::github::update_branch(&pr.repo, pr.number, &pr.head_oid),
         Action::EnableAutoMerge => {
+            crate::github::verify_target(pr, false)?;
             crate::github::set_auto_merge(&pr.url, pr.merge_method, true, &pr.head_oid)
         }
-        Action::RerequestReview(who) => crate::github::request_reviewers(&pr.repo, pr.number, who),
+        Action::RerequestReview(who) => {
+            crate::github::verify_target(pr, false)?;
+            crate::github::request_reviewers(&pr.repo, pr.number, who)
+        }
     }
 }
 

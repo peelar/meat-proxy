@@ -34,6 +34,8 @@ pub(crate) fn setup(s: &mut App, waker: rune::Waker) {
             }
         });
     }
+    s.desk.diff.set_waker(waker.clone());
+    s.desk.comments.set_waker(waker.clone());
     s.boot_worker.set_waker(waker.clone());
     s.sync_worker.set_waker(waker.clone());
     s.ai.worker.set_waker(waker.clone());
@@ -75,13 +77,20 @@ pub(crate) fn deliver_events(
     // Saving an event first is what makes it new: one already saved was shown before.
     let new: Vec<NotificationEvent> = events
         .into_iter()
+        .filter(|e| {
+            !s.prs
+                .iter()
+                .any(|p| p.url == e.pr_url && s.desk.data.done.contains_key(&p.id))
+        })
         .filter(|event| db.insert_notification(event).unwrap_or(false))
         .collect();
     let mut delivered = Vec::new();
-    for event in new {
-        if !quiet {
+    if !quiet {
+        for event in stacks::consolidate(&s.prs, &new) {
             notify::dispatch_system_notification(&event, true);
         }
+    }
+    for event in new {
         delivered.push(event.pr_url.clone());
         s.notifications.insert(0, event);
     }
@@ -93,12 +102,30 @@ pub(crate) fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         return false;
     }
     let mut changed = false;
+    if let Some((id, range, result)) = s.desk.diff.take()
+        && let Some(viewer) = s.desk.viewer.as_mut()
+        && viewer.id == id
+        && viewer.range == range
+    {
+        viewer.result = Some(result);
+        changed = true;
+    }
+    if let Some(thread) = s.desk.comments.take()
+        && s.desk
+            .viewer
+            .as_ref()
+            .is_some_and(|v| v.id == thread.id && v.range.head == thread.head)
+    {
+        s.desk.discussion = Some(thread);
+        changed = true;
+    }
     changed |= apply_typed(s, tx);
     changed |= on_boot(s);
     changed |= on_setup(s, tx);
     changed |= on_sync(s, clock);
     changed |= tick_intro(s, tx);
     changed |= on_judgments(s);
+    changed |= s.poll_reviews();
     on_notifications(s, clock);
     run_timers(s, clock);
     changed |= on_update(s, clock);
@@ -280,10 +307,12 @@ fn on_sync(s: &mut App, clock: f64) -> bool {
                 s.repos = github::infer_repos_from_prs(&out.prs, &s.repos);
                 s.note_arrivals(&out.prs);
                 s.prs = out.prs;
+                s.reconcile_work();
                 if s.rank_refresh_pending {
                     s.refresh_ranks();
                 }
                 s.queue_judgments();
+                s.plan_reviews();
                 s.after_sync_track();
                 s.run_autonomy();
                 let events: Vec<_> = events
@@ -355,6 +384,7 @@ fn on_judgments(s: &mut App) -> bool {
         if s.ai.enabled {
             s.store_judgments(batch.judged);
         }
+        s.plan_reviews();
         changed = true;
     }
     changed
@@ -377,8 +407,9 @@ fn on_notifications(s: &mut App, clock: f64) {
             })
             .filter(|e| !s.is_ignored_url(&e.pr_url))
             .collect();
+        let has_events = !events.is_empty();
         let announced = deliver_events(s, events, false);
-        if !announced.is_empty() && !s.sync_worker.is_pending() {
+        if has_events && !s.sync_worker.is_pending() {
             s.trigger_sync();
         }
         let now = std::time::Instant::now();
@@ -454,26 +485,30 @@ fn on_autonomy(s: &mut App) -> bool {
     let mut changed = false;
     if let Some(results) = s.autonomy_worker.take() {
         let mut errors = Vec::new();
+        let mut notices = Vec::new();
         let now = chrono::Utc::now().timestamp();
         // Each is keyed by the commit it ran on, which a sync that landed meanwhile may have moved.
         for (pr, action, result) in results {
+            s.finish(&pr.id, &result);
             let pr = &pr;
             // Done or failed, once per commit: a failure would fail the same way every minute.
             s.autonomy_done.insert(autonomy::key(pr, &action), now);
             match result {
                 Ok(()) => {
-                    let body = action.announce(pr);
-                    notify::post(
-                        &format!("autonomy-{}", autonomy::key(pr, &action)),
-                        crate::profile::app_name(),
-                        &body,
-                        Some(&pr.url),
-                        s.native_notifications && s.allow_os_side_effects,
-                    );
+                    notices.push(NotificationEvent {
+                        id: format!("autonomy-{}", autonomy::key(pr, &action)),
+                        title: action.announce(pr),
+                        body: pr.title.clone(),
+                        pr_url: pr.url.clone(),
+                        kind: model::NotificationKind::ReviewActivity,
+                        timestamp_label: "just now".into(),
+                        unread: true,
+                    });
                 }
                 Err(error) => errors.push(format!("{}#{}: {error}", pr.repo, pr.number)),
             }
         }
+        deliver_events(s, notices, false);
         s.autonomy_done
             .retain(|_, at| now - *at < autonomy::DONE_KEPT_SECS);
         if let Some(db) = s.db() {
@@ -501,6 +536,7 @@ fn on_autonomy(s: &mut App) -> bool {
 fn on_actions(s: &mut App) -> bool {
     let (landed, mut changed) = s.auto_merge_jobs.take_landed();
     for (id, enable, result) in landed {
+        s.finish(&id, &result);
         match result {
             Ok(()) => {
                 if let Some(pr) = s.prs.iter_mut().find(|p| p.id == id) {
@@ -553,6 +589,7 @@ fn on_actions(s: &mut App) -> bool {
     }
 
     if let Some((id, result)) = s.merge_worker.take() {
+        s.finish(&id, &result);
         s.merging.retain(|m| *m != id);
         match result {
             Ok(()) => {
@@ -565,6 +602,7 @@ fn on_actions(s: &mut App) -> bool {
         changed = true;
     }
     if let Some((id, what, result)) = s.unblock_worker.take() {
+        s.finish(&id, &result);
         s.unblocking.retain(|u| *u != id);
         match result {
             Ok(()) => {
@@ -597,6 +635,17 @@ fn on_actions(s: &mut App) -> bool {
     }
     if let Some((pr, result)) = s.agent_worker.take() {
         s.agent_running = None;
+        let receipt = match &result {
+            Ok(agent::Outcome::Pushed(fix)) => {
+                s.desk.data.fixes.insert(pr.id.clone(), fix.clone());
+                Ok(())
+            }
+            Ok(agent::Outcome::NothingPushed { said, folder }) => {
+                Err(format!("No push. {said} · {}", folder.display()))
+            }
+            Err(e) => Err(e.clone()),
+        };
+        s.finish(&pr.id, &receipt);
         let sound_on = s.native_notifications && s.allow_os_side_effects;
         let id = pr.id.clone();
         match result {
@@ -609,7 +658,7 @@ fn on_actions(s: &mut App) -> bool {
                     sound_on,
                 );
                 match outcome {
-                    agent::Outcome::Pushed => {
+                    agent::Outcome::Pushed(_) => {
                         s.agent_fixed.retain(|(f, _)| *f != id);
                         s.agent_fixed.push((id, std::time::Instant::now()));
                         s.trigger_sync();
@@ -639,6 +688,7 @@ fn on_actions(s: &mut App) -> bool {
     let (approvals, landed) = s.approve_jobs.take_landed();
     changed |= landed;
     for (id, (), result) in approvals {
+        s.finish(&id, &result);
         match result {
             Ok(()) => {
                 s.record_pace(pace::Kind::Approve, &id);

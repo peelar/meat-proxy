@@ -352,3 +352,24 @@ pub(crate) fn notice_frame(k: &Kit, notice: &Notice) -> El {
         .fill(fill)
         .border(1.0, edge)
 }
+
+pub(crate) const SNOOZE: rune::Icon = rune::Icon {
+    name: "snooze",
+    view: 16.,
+    body: r#"<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.35" d="M8 2a6 6 0 1 1 0 12a6 6 0 1 1 0-12ZM8 4.5V8l2.5 1.5"/>"#,
+};
+pub(crate) const DONE: rune::Icon = rune::Icon {
+    name: "done",
+    view: 16.,
+    body: r#"<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.35" d="M8 2a6 6 0 1 1 0 12a6 6 0 1 1 0-12ZM5 8l2 2 4-4"/>"#,
+};
+pub(crate) const ASK: rune::Icon = rune::Icon {
+    name: "ask",
+    view: 16.,
+    body: r#"<path stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" fill="none" d="M4 2h8a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H7l-4 3v-3a2 2 0 0 1-1-2V4a2 2 0 0 1 2-2Z"/>"#,
+};
+pub(crate) const REMEMBER: rune::Icon = rune::Icon {
+    name: "remember",
+    view: 16.,
+    body: r#"<path stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" fill="none" d="M4 2h8v12l-4-3-4 3Z"/>"#,
+};

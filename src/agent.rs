@@ -3,8 +3,7 @@
 //! The button's alternative is Copy prompt, which hands the same prompt to an agent the user runs
 //! themselves. Here meat proxy runs it: it clones the repository into its own folder, checks the
 //! pull request out, starts Claude Code or Codex there without a terminal and waits for it. It
-//! then asks GitHub whether the branch moved, which is the only thing it can know right away; the
-//! next sync says whether the checks and the merge came out right.
+//! checks the local commit against the remote revision. The next sync supplies CI results.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -145,7 +144,7 @@ pub struct Config {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// The agent finished and the pull request has a new head commit.
-    Pushed,
+    Pushed(crate::workflow::Fix),
     /// The agent finished and pushed nothing; its last words, and where the clone stayed.
     NothingPushed { said: String, folder: PathBuf },
 }
@@ -154,7 +153,7 @@ impl Outcome {
     pub fn announce(&self, pr: &PullRequest) -> String {
         let name = format!("{}#{}", pr.repo, pr.number);
         match self {
-            Outcome::Pushed => format!("Pushed a fix to {name}. Checks are running again."),
+            Outcome::Pushed(_) => format!("New agent commit on {name}. Review it and check CI."),
             Outcome::NothingPushed { .. } => {
                 format!("The agent finished on {name} but pushed nothing")
             }
@@ -162,7 +161,7 @@ impl Outcome {
     }
 }
 
-fn command(program: &str) -> Command {
+pub(crate) fn command(program: &str) -> Command {
     let mut cmd = Command::new(program);
     let inherited = std::env::var_os("PATH").unwrap_or_default();
     let mut paths: Vec<PathBuf> = std::env::split_paths(&inherited).collect();
@@ -187,7 +186,11 @@ fn workspace(pr: &PullRequest) -> PathBuf {
         .join(".config")
         .join(crate::profile::dir_name())
         .join("agents");
-    base.join(format!("{}-{}", pr.repo.replace('/', "-"), pr.number))
+    let run = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    base.join(format!("{}-{}-{run}", pr.repo.replace('/', "-"), pr.number))
 }
 
 /// What the agent is told: the prompt Copy prompt would have copied, said to an agent that
@@ -197,7 +200,7 @@ pub fn instructions(pr: &PullRequest, prompt: &str) -> String {
         "You are working unattended: nobody will answer questions, so decide and carry on.\n\
          The pull request {} is already checked out in the current directory, on its own branch.\n\n\
          {prompt}\n\n\
-         When the work is done, push to the pull request's branch. Do not open a new pull request. \
+         Report the tests you ran and their results in your final message. When the work is done, push to the pull request's branch. Do not open a new pull request. \
          If you cannot fix it, push nothing and say why in your last message.",
         pr.url
     )
@@ -253,7 +256,6 @@ fn agent_command(cfg: &Config, dir: &Path, prompt: &str) -> Command {
 /// done: call it from a worker.
 pub fn run(pr: &PullRequest, prompt: &str, cfg: &Config) -> Result<Outcome, String> {
     let dir = workspace(pr);
-    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.parent().unwrap_or(&dir)).map_err(|e| e.to_string())?;
 
     let mut clone = crate::github::gh_command();
@@ -269,6 +271,14 @@ pub fn run(pr: &PullRequest, prompt: &str, cfg: &Config) -> Result<Outcome, Stri
         .current_dir(&dir);
     run_checked(checkout, "Could not check out the pull request")?;
 
+    let git = |args: &[&str]| {
+        let mut cmd = command("git");
+        cmd.current_dir(&dir).args(args);
+        run_checked(cmd, "Could not verify the agent checkout")
+    };
+    if pr.head_oid.is_empty() || git(&["rev-parse", "HEAD"])? != pr.head_oid {
+        return Err("The branch changed before the agent started.".into());
+    }
     let mut cmd = agent_command(cfg, &dir, &instructions(pr, prompt));
     let mut child = cmd
         .current_dir(&dir)
@@ -335,8 +345,28 @@ pub fn run(pr: &PullRequest, prompt: &str, cfg: &Config) -> Result<Outcome, Stri
     ]);
     let now = run_checked(head, "Could not read the pull request")?;
     if !now.is_empty() && now != pr.head_oid {
+        let local = git(&["rev-parse", "HEAD"])?;
+        let log = git(&["reflog", "-1", "--format=%gs", "HEAD"])?;
+        if !attributed(
+            &local,
+            &now,
+            &log,
+            git(&["merge-base", "--is-ancestor", &pr.head_oid, "HEAD"]).is_ok(),
+        ) {
+            return Err(format!(
+                "Branch moved without a matching local commit. Inspect {}",
+                dir.display()
+            ));
+        }
         let _ = std::fs::remove_dir_all(&dir);
-        Ok(Outcome::Pushed)
+        Ok(Outcome::Pushed(crate::workflow::Fix {
+            before: pr.head_oid.clone(),
+            after: now,
+            provider: cfg.provider.label().into(),
+            report: tail(&said),
+            ci: "Awaiting sync".into(),
+            original_checks: pr.failing_checks.iter().map(|c| c.name.clone()).collect(),
+        }))
     } else {
         Ok(Outcome::NothingPushed {
             said: tail(&said),
@@ -345,9 +375,24 @@ pub fn run(pr: &PullRequest, prompt: &str, cfg: &Config) -> Result<Outcome, Stri
     }
 }
 
+fn attributed(local: &str, remote: &str, reflog: &str, descendant: bool) -> bool {
+    !local.is_empty()
+        && local == remote
+        && (reflog.starts_with("commit:") || reflog.starts_with("commit ("))
+        && descendant
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_moved_remote_is_not_proof_of_an_agent_commit() {
+        assert!(!attributed("a", "b", "commit: fix", true));
+        assert!(!attributed("a", "a", "pull: Fast-forward", true));
+        assert!(!attributed("a", "a", "commit: fix", false));
+        assert!(attributed("a", "a", "commit: fix", true));
+    }
 
     #[test]
     fn providers_round_trip_through_their_saved_names() {

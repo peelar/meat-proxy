@@ -93,7 +93,6 @@ fn model_select(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .appearance(SelectAppearance::Field)
         .width(220.0)
         .current(Some(&current))
-        .disabled(!s.agent.enabled)
         .open(s.agent_model_open)
         .on_toggle(|s: &mut App| s.agent_model_open = !s.agent_model_open)
         .on_close(|s: &mut App| s.agent_model_open = false)
@@ -358,6 +357,7 @@ pub(crate) fn settings_content(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 )),
         )
         .child(panel(k).child(agent_section(s, k, layer)))
+        .child(panel(k).child(review_settings(s, k)))
         .child(panel(k).child(autonomy_section(s, k)))
         .child(panel(k).child(pace_section(s, k)))
         .children(s.ai.feature.then(|| panel(k).child(ai_section)))
@@ -515,4 +515,67 @@ pub(crate) fn repositories_modal(s: &App, k: &Kit) -> El {
         .fill(k.c.scrim)
         .center()
         .child(dialog)
+}
+
+fn review_settings(s: &App, k: &Kit) -> El {
+    let cfg = &s.history().settings;
+    let switch = |label: &'static str, on: bool, field: fn(&mut triage::Settings) -> &mut bool| {
+        setup_row(
+            k,
+            label,
+            Switch::new(on)
+                .label(label)
+                .hide_label()
+                .on_toggle(move |s: &mut App| {
+                    *field(&mut s.desk.data.history.settings) ^= true;
+                    let patch = s.history().settings.patch;
+                    if let Some(cfg) = s.ai.config.as_mut()
+                        && cfg.include_patch != patch
+                    {
+                        s.ai.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                        cfg.include_patch = patch;
+                        s.queue_judgments();
+                    }
+                    if s.save_workflow() {
+                        s.plan_reviews()
+                    }
+                })
+                .build(k)
+                .key(label),
+        )
+    };
+    let field = |label: &'static str, value: &TextEdit, edit: fn(&mut App) -> &mut TextEdit| {
+        setup_row(
+            k,
+            label,
+            TextInput::new(value)
+                .width(Some(300.))
+                .label(label)
+                .on_edit(edit)
+                .build(k)
+                .key(label),
+        )
+    };
+    col().w_full().gap(10.)
+        .child(text("Review triage").font(SECTION_TITLE).color(k.c.text_base))
+        .child(text("AI sorting can send small public patches to the configured scoring API. Deep reviews use the selected agent above, independently of Fix. They share the diff, nearby code, feedback and saved notes with that provider. Reviews never post on GitHub.").wrap().font(k.ty.small).color(k.c.text_muted))
+        .child(switch("Include public patches in AI sorting",cfg.patch,|c|&mut c.patch))
+        .child(switch("Investigate requests assigned to me",cfg.automatic,|c|&mut c.automatic))
+        .child(switch("Investigate my own PRs",cfg.mine,|c|&mut c.mine))
+        .child(switch("Allow deep reviews of private repositories",cfg.private,|c|&mut c.private))
+        .child(switch("Also investigate routine changes",cfg.thorough,|c|&mut c.thorough))
+        .child(switch("Run two reviews at once",cfg.parallel,|c|&mut c.parallel))
+        .child(field("Always inspect paths (comma-separated)",&s.review_paths,|s|&mut s.review_paths))
+        .child(field("Reviewer instructions",&s.review_instructions,|s|&mut s.review_instructions))
+        .child(field("Daily agent calls including questions",&s.review_limit,|s|&mut s.review_limit))
+        .child(Button::new("Save review preferences").on_press(|s:&mut App|{
+            let Ok(limit @ 1..=100)=s.review_limit.text.trim().parse::<usize>()else{
+                s.status_banner=Some(Notice::error("Invalid daily limit.","Choose a number from 1 to 100."));return
+            };
+            let cfg=&mut s.desk.data.history.settings;
+            cfg.limit=limit;
+            cfg.instructions=s.review_instructions.text.trim().into();
+            cfg.paths=s.review_paths.text.trim().into();
+            if s.save_workflow(){s.plan_reviews()}
+        }).build(k))
 }

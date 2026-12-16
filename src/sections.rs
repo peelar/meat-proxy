@@ -16,31 +16,30 @@ use std::collections::HashMap;
 
 const DEFAULT_JSON: &str = r#"{
   "questions": [
-    { "id": "urgent", "at": 0.6, "ask": "Does the title or description itself state time pressure: a deadline, a customer or release waiting on it, an outage or production incident, or the words urgent, asap, hotfix or blocker? An ordinary bug fix, feature or improvement is NOT urgent." },
-    { "id": "reading", "at": 0.67, "ask": "How much reading does a reviewer need before approving this pull request? Judge from the changed file paths and the description.",
-      "scale": [
-        "Approve on sight: mechanical or trivial (typos, docs, renames, generated code, dependency or version bumps, snapshots)",
-        "Quick read: small, self-contained, low-risk change",
-        "Careful read: changes logic or behaviour, touches several areas, or needs context to judge",
-        "Deep review: security, auth, payments, data migrations, infrastructure, or a large or cross-cutting change"
-      ] }
+    {"id": "urgent", "at": 0.6, "ask": "Does the title or description itself state time pressure: a deadline, a customer or release waiting on it, an outage or production incident, or the words urgent, asap, hotfix or blocker? An ordinary bug fix, feature or improvement is NOT urgent."},
+    {"id": "reading", "at": 0.67, "ask": "How much reading does a reviewer need before approving this pull request? Judge from the changed file paths and the description.", "scale": ["Approve on sight: mechanical or trivial (typos, docs, renames, generated code, dependency or version bumps, snapshots)", "Quick read: small, self-contained, low-risk change", "Careful read: changes logic or behaviour, touches several areas, or needs context to judge", "Deep review: security, auth, payments, data migrations, infrastructure, or a large or cross-cutting change"]},
+    {"id": "mechanical", "ask": "Does the actual patch demonstrate a purely mechanical change with no semantic difference? Missing patch means no."},
+    {"id": "behavior", "ask": "Could observable behavior change, including errors, defaults or compatibility?"},
+    {"id": "sensitive", "ask": "Does this affect access, money, secrets, infrastructure, data integrity or public contracts?"},
+    {"id": "context", "ask": "Would verifying correctness require looking beyond the supplied material?"},
+    {"id": "decision", "ask": "Does this require a human choice about a product rule or architecture?"},
+    {"id": "pattern", "ask": "Does the patch consistently apply the same existing pattern?"},
+    {"id": "followup", "ask": "Is this specifically addressing prior review feedback?"}
   ],
   "sections": [
-    { "name": "Merge these", "when": ["is:approved"] },
-    { "name": "Hotfixes", "when": ["asked:me", "title:hotfix"] },
-    { "name": "Security", "when": ["asked:me", "title:security"] },
-    { "name": "Do first", "when": ["asked:me", "urgent"] },
-    { "name": "Read carefully", "when": ["asked:me", "reading>=0.67"] },
-    { "name": "Approve at will", "when": ["asked:me", "reading<0.2", "lines<400"] },
-    { "name": "Big reviews", "when": ["asked:me", "lines>=600"] },
-    { "name": "Review these", "when": ["asked:me"] },
-    { "name": "Unblock", "when": ["is:blocked"] },
-    { "name": "Address feedback", "when": ["is:changes-requested"] },
-    { "name": "Team reviews", "when": ["asked:team"] },
-    { "name": "Get a reviewer", "when": ["is:unreviewed"] },
-    { "name": "Get these ready", "when": ["is:active-draft"] },
-    { "name": "Finish or close", "when": ["is:stale-draft"] },
-    { "name": "Waiting on review", "when": ["is:waiting"] }
+    {"name": "Merge these", "when": ["is:approved"]},
+    {"name": "Needs you", "when": ["asked:me", "review:needs"]},
+    {"name": "Quick look", "when": ["asked:me", "review:quick"]},
+    {"name": "LGTM", "when": ["asked:me", "review:lgtm"]},
+    {"name": "Unclassified", "when": ["asked:me", "review:unknown"]},
+    {"name": "Reviewing", "when": ["asked:me", "review:running"]},
+    {"name": "Unblock", "when": ["is:blocked"]},
+    {"name": "Address feedback", "when": ["is:changes-requested"]},
+    {"name": "Team reviews", "when": ["asked:team"]},
+    {"name": "Get a reviewer", "when": ["is:unreviewed"]},
+    {"name": "Get these ready", "when": ["is:active-draft"]},
+    {"name": "Finish or close", "when": ["is:stale-draft"]},
+    {"name": "Waiting on review", "when": ["is:waiting"]}
   ]
 }
 "#;
@@ -89,6 +88,7 @@ enum Term {
     AskedMe,
     AskedTeam,
     AskedAny,
+    Review(crate::triage::Bucket),
     Is(Is),
     External,
     Bot,
@@ -118,9 +118,12 @@ pub struct Section {
 impl Section {
     /// Whether the model has a say in who belongs here.
     pub fn uses_model(&self) -> bool {
-        self.when
-            .iter()
-            .any(|c| matches!(c.term, Term::Question(_) | Term::Level(..)))
+        self.when.iter().any(|c| {
+            matches!(
+                c.term,
+                Term::Question(_) | Term::Level(..) | Term::Review(_)
+            )
+        })
     }
 }
 
@@ -128,6 +131,7 @@ impl Section {
 pub struct Subject<'a> {
     pub pr: &'a PullRequest,
     pub attention: PrAttention,
+    pub recommendation: Option<crate::triage::Bucket>,
     /// What the model (or a rule) answered, by question id; empty when sorting by rules alone.
     pub answers: &'a HashMap<String, f32>,
 }
@@ -222,6 +226,9 @@ impl Layout {
     /// Whether any section depends on a question: `needed_questions` is not empty. Asked for every
     /// row on every frame, so it allocates nothing.
     pub fn asks_anything(&self) -> bool {
+        if self.has_review_policy() {
+            return true;
+        }
         self.sections
             .iter()
             .flat_map(|s| &s.when)
@@ -229,7 +236,15 @@ impl Layout {
     }
 
     /// The questions something in the layout depends on. Without any, no model is ever asked.
+    fn has_review_policy(&self) -> bool {
+        self.sections
+            .iter()
+            .any(|s| s.when.iter().any(|c| matches!(c.term, Term::Review(_))))
+    }
     pub fn needed_questions(&self) -> Vec<Question> {
+        if self.has_review_policy() {
+            return self.questions.clone();
+        }
         let mut used: Vec<&str> = Vec::new();
         for cond in self.sections.iter().flat_map(|s| &s.when) {
             if let Term::Question(id) | Term::Level(id, ..) = &cond.term
@@ -257,6 +272,12 @@ impl Layout {
     fn holds(&self, cond: &Cond, subject: &Subject) -> bool {
         let pr = subject.pr;
         let yes = match &cond.term {
+            Term::Review(bucket) => {
+                subject
+                    .recommendation
+                    .unwrap_or_else(|| crate::triage::fast(pr, subject.answers).0)
+                    == *bucket
+            }
             Term::Any => true,
             Term::Mine => pr.ownership == crate::model::Ownership::Mine,
             Term::Theirs => pr.ownership == crate::model::Ownership::Theirs,
@@ -336,6 +357,11 @@ fn parse_cond(word: &str, question_ids: &[&str]) -> Result<Cond, String> {
     };
     let lower = rest.to_ascii_lowercase();
     let term = match lower.as_str() {
+        "review:needs" => Term::Review(crate::triage::Bucket::Needs),
+        "review:quick" => Term::Review(crate::triage::Bucket::Quick),
+        "review:lgtm" => Term::Review(crate::triage::Bucket::Lgtm),
+        "review:unknown" => Term::Review(crate::triage::Bucket::Unknown),
+        "review:running" => Term::Review(crate::triage::Bucket::Running),
         "any" => Term::Any,
         "mine" => Term::Mine,
         "theirs" => Term::Theirs,
@@ -457,6 +483,7 @@ mod tests {
         Subject {
             pr,
             attention,
+            recommendation: None,
             answers,
         }
     }
@@ -471,11 +498,11 @@ mod tests {
     }
 
     #[test]
-    fn the_defaults_parse_and_ask_two_questions() {
+    fn the_defaults_ask_the_review_questions() {
         let layout = Layout::default();
         assert_eq!(layout.sections[0].name, "Merge these");
         assert_eq!(layout.sections.last().unwrap().name, "Waiting on review");
-        assert_eq!(layout.needed_questions().len(), 2);
+        assert_eq!(layout.needed_questions().len(), 9);
         assert!(layout.asks_anything());
         assert!(layout.sections[3].uses_model() && !layout.sections[0].uses_model());
     }
@@ -485,6 +512,9 @@ mod tests {
         let layout = Layout::default();
         let none = HashMap::new();
         let mut pr = review();
+        pr.files = vec!["src/app.rs".into()];
+        pr.changed_files = Some(1);
+        pr.additions = 40;
         let assigned = PrAttention::IncomingAssigned;
         let name = |layout: &Layout, s: &Subject| {
             layout
@@ -493,34 +523,34 @@ mod tests {
         };
         assert_eq!(
             name(&layout, &subject(&pr, assigned, &none)).as_deref(),
-            Some("Review these")
+            Some("Quick look")
         );
         pr.additions = 900;
         assert_eq!(
             name(&layout, &subject(&pr, assigned, &none)).as_deref(),
-            Some("Big reviews")
+            Some("Needs you")
         );
         // Big is never approved on sight, whatever the model says.
         let skim = HashMap::from([("reading".to_owned(), 0.05)]);
         assert_eq!(
             name(&layout, &subject(&pr, assigned, &skim)).as_deref(),
-            Some("Big reviews")
+            Some("Needs you")
         );
         pr.additions = 40;
         assert_eq!(
             name(&layout, &subject(&pr, assigned, &skim)).as_deref(),
-            Some("Approve at will")
+            Some("Quick look")
         );
         let deep = HashMap::from([("reading".to_owned(), 0.9)]);
         assert_eq!(
             name(&layout, &subject(&pr, assigned, &deep)).as_deref(),
-            Some("Read carefully")
+            Some("Needs you")
         );
-        // Urgent beats both.
+        // Urgency affects order within a section.
         let both = HashMap::from([("reading".to_owned(), 0.05), ("urgent".to_owned(), 0.8)]);
         assert_eq!(
             name(&layout, &subject(&pr, assigned, &both)).as_deref(),
-            Some("Do first")
+            Some("Quick look")
         );
         // Team requests land in their own section.
         assert_eq!(
@@ -578,7 +608,7 @@ mod tests {
         assert!(wildcard("a*c*e", "abcde") && !wildcard("a*c*e", "abcd"));
         assert!(!wildcard("saleor", "saleor/x"));
         let a = Layout::default();
-        let b = Layout::parse(&DEFAULT_JSON.replace("Do first", "Now")).unwrap();
+        let b = Layout::parse(&DEFAULT_JSON.replace("Needs you", "Now")).unwrap();
         assert_ne!(a.fingerprint, b.fingerprint);
         assert_eq!(a.fingerprint, Layout::default().fingerprint);
     }
