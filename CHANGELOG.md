@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.28
 
 - Distinguish your PRs from review requests in the inbox, see agent verdicts on your rows and find Unclassified at the bottom.
 
